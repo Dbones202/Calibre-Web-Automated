@@ -2443,6 +2443,759 @@ def admin_metadata_db_book(book_id):
     return resp
 
 
+def _parse_truthy_param(value) -> bool:
+    """Return True when a query parameter represents an enabled boolean flag."""
+    return str(value or "").strip().lower() in ("1", "true", "yes")
+
+
+def _parse_tri_bool_param(name: str, raw: str):
+    """Parse a tri-state filter parameter: 'true'/'1', 'false'/'0', or 'null'."""
+    norm = str(raw).strip().lower()
+    if norm in ("true", "1"):
+        return True
+    if norm in ("false", "0"):
+        return False
+    if norm == "null":
+        return "null"
+    raise ValueError(f"invalid {name} parameter: expected true, false, or null")
+
+
+def _parse_bounded_int(name: str, raw, default: int, min_value: int, max_value=None) -> int:
+    """Parse an integer query parameter, validating lower bound and clamping upper bound."""
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        raise ValueError(f"invalid {name} parameter: expected integer")
+    if value < min_value:
+        raise ValueError(f"invalid {name} parameter: must be >= {min_value}")
+    if max_value is not None and value > max_value:
+        return max_value
+    return value
+
+
+def _parse_list_params(args, name: str) -> list:
+    """Collect repeatable and/or comma-separated query parameters, deduplicating case-insensitively."""
+    if hasattr(args, "getlist"):
+        raw_values = args.getlist(name)
+    else:
+        single = args.get(name)
+        raw_values = [single] if single is not None else []
+    result = []
+    seen = set()
+    for raw in raw_values:
+        if raw is None:
+            continue
+        for part in str(raw).split(","):
+            item = part.strip()
+            if not item:
+                continue
+            key = item.lower()
+            if key not in seen:
+                seen.add(key)
+                result.append(item)
+    return result
+
+
+def _json_response(payload: dict, status: int = 200):
+    """Return a JSON response with Cache-Control: no-store."""
+    resp = jsonify(payload)
+    resp.status_code = status
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+def _query_app_db_shelves(app_db_path: str, current_user_id: int, all_users: bool = False) -> list:
+    """List shelves and book counts from app.db in one read-only snapshot."""
+    import sqlite3
+    from contextlib import closing
+    from pathlib import Path
+
+    src_uri = Path(app_db_path).resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(src_uri, uri=True, timeout=5.0, isolation_level=None)) as con:
+        con.execute("PRAGMA query_only = ON;")
+        con.execute("PRAGMA busy_timeout = 5000;")
+        con.row_factory = sqlite3.Row
+        con.execute("BEGIN DEFERRED;")
+        try:
+            sql = (
+                "SELECT s.id, s.name, s.is_public, s.user_id, COUNT(bsl.book_id) AS book_count "
+                "FROM shelf s "
+                "LEFT JOIN book_shelf_link bsl ON bsl.shelf = s.id "
+            )
+            params = ()
+            if not all_users:
+                sql += "WHERE (s.is_public = 1 OR s.user_id = ?) "
+                params = (int(current_user_id),)
+            sql += (
+                "GROUP BY s.id, s.name, s.is_public, s.user_id "
+                "ORDER BY s.is_public DESC, s.name COLLATE NOCASE ASC, s.id ASC"
+            )
+            rows = con.execute(sql, params).fetchall()
+            return [
+                {
+                    "id": int(r["id"]),
+                    "name": r["name"],
+                    "is_public": bool(r["is_public"]),
+                    "user_id": int(r["user_id"]) if r["user_id"] is not None else None,
+                    "owned_by_me": (r["user_id"] == current_user_id),
+                    "book_count": int(r["book_count"] or 0),
+                }
+                for r in rows
+            ]
+        finally:
+            try:
+                con.execute("ROLLBACK;")
+            except sqlite3.Error:
+                pass
+
+
+def _query_app_db_shelf_books(app_db_path: str, shelf_id: int, current_user_id: int, all_users: bool = False):
+    """Fetch a visible shelf and its ordered book IDs from app.db in one read-only snapshot."""
+    import sqlite3
+    from contextlib import closing
+    from pathlib import Path
+
+    src_uri = Path(app_db_path).resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(src_uri, uri=True, timeout=5.0, isolation_level=None)) as con:
+        con.execute("PRAGMA query_only = ON;")
+        con.execute("PRAGMA busy_timeout = 5000;")
+        con.row_factory = sqlite3.Row
+        con.execute("BEGIN DEFERRED;")
+        try:
+            shelf_row = con.execute(
+                "SELECT id, name, is_public, user_id FROM shelf WHERE id = ?",
+                (int(shelf_id),),
+            ).fetchone()
+            if shelf_row is None:
+                return None
+            is_public = bool(shelf_row["is_public"])
+            owner_id = shelf_row["user_id"]
+            if not is_public and owner_id != current_user_id and not all_users:
+                return None
+            book_rows = con.execute(
+                'SELECT book_id FROM book_shelf_link WHERE shelf = ? ORDER BY "order" ASC, book_id ASC',
+                (int(shelf_id),),
+            ).fetchall()
+            shelf_info = {
+                "id": int(shelf_row["id"]),
+                "name": shelf_row["name"],
+                "is_public": is_public,
+                "user_id": int(owner_id) if owner_id is not None else None,
+                "owned_by_me": (owner_id == current_user_id),
+            }
+            book_ids = [int(r["book_id"]) for r in book_rows if r["book_id"] is not None]
+            return shelf_info, book_ids
+        finally:
+            try:
+                con.execute("ROLLBACK;")
+            except sqlite3.Error:
+                pass
+
+
+def _resolve_custom_column_map(con, tables: set) -> dict:
+    """Resolve metadata.db custom_columns definitions for labels 'sorted', 'cleaned', and 'shelf'."""
+    cc_map = {}
+    if "custom_columns" not in tables:
+        return cc_map
+    rows = con.execute(
+        "SELECT id, label, datatype FROM custom_columns WHERE label IN ('sorted', 'cleaned', 'shelf')"
+    ).fetchall()
+    for r in rows:
+        col_id = int(r[0])
+        label = r[1]
+        datatype = r[2]
+        value_table = f"custom_column_{col_id}"
+        if value_table not in tables:
+            continue
+        link_table = f"books_custom_column_{col_id}_link"
+        has_link = link_table in tables
+        val_cols = {c[1] for c in con.execute(f'PRAGMA table_info("{value_table}")').fetchall()}
+        if not has_link and "book" not in val_cols:
+            continue
+        cc_map[label] = {
+            "id": col_id,
+            "label": label,
+            "datatype": datatype,
+            "value_table": value_table,
+            "link_table": link_table if has_link else None,
+        }
+    return cc_map
+
+
+def _hydrate_compact_books(con, book_ids: list, tables: set = None, cc_map: dict = None) -> list:
+    """Hydrate compact book summaries from an open read-only metadata.db connection, preserving order."""
+    if not book_ids:
+        return []
+    if tables is None:
+        tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+    if cc_map is None:
+        cc_map = _resolve_custom_column_map(con, tables)
+
+    unique_ids = list(dict.fromkeys(int(bid) for bid in book_ids))
+    book_cols = {c[1] for c in con.execute('PRAGMA table_info("books")').fetchall()}
+    select_parts = ["id", "title"]
+    for col in ("series_index", "has_cover", "timestamp", "pubdate", "path"):
+        select_parts.append(col if col in book_cols else f"NULL AS {col}")
+    select_sql = ", ".join(select_parts)
+
+    books_by_id = {}
+    authors_by_book = {}
+    series_by_book = {}
+    tags_by_book = {}
+    formats_by_book = {}
+    identifiers_by_book = {}
+    cc_values = {"sorted": {}, "cleaned": {}, "shelf": {}}
+
+    for i in range(0, len(unique_ids), 500):
+        chunk = unique_ids[i:i + 500]
+        placeholders = ",".join("?" for _ in chunk)
+
+        for r in con.execute(
+            f"SELECT {select_sql} FROM books WHERE id IN ({placeholders})", chunk
+        ).fetchall():
+            books_by_id[int(r["id"])] = r
+
+        if "authors" in tables and "books_authors_link" in tables:
+            for r in con.execute(
+                f"SELECT bal.book, a.name FROM books_authors_link bal "
+                f"JOIN authors a ON a.id = bal.author "
+                f"WHERE bal.book IN ({placeholders}) "
+                f"ORDER BY bal.id ASC, a.id ASC",
+                chunk,
+            ).fetchall():
+                authors_by_book.setdefault(int(r[0]), []).append(r[1])
+
+        if "series" in tables and "books_series_link" in tables:
+            for r in con.execute(
+                f"SELECT bsl.book, s.name FROM books_series_link bsl "
+                f"JOIN series s ON s.id = bsl.series "
+                f"WHERE bsl.book IN ({placeholders}) "
+                f"ORDER BY bsl.id ASC, s.id ASC",
+                chunk,
+            ).fetchall():
+                series_by_book.setdefault(int(r[0]), r[1])
+
+        if "tags" in tables and "books_tags_link" in tables:
+            for r in con.execute(
+                f"SELECT btl.book, t.name FROM books_tags_link btl "
+                f"JOIN tags t ON t.id = btl.tag "
+                f"WHERE btl.book IN ({placeholders}) "
+                f"ORDER BY t.name COLLATE NOCASE ASC, t.id ASC",
+                chunk,
+            ).fetchall():
+                tags_by_book.setdefault(int(r[0]), []).append(r[1])
+
+        if "data" in tables:
+            for r in con.execute(
+                f"SELECT book, format FROM data WHERE book IN ({placeholders}) ORDER BY format ASC",
+                chunk,
+            ).fetchall():
+                formats_by_book.setdefault(int(r[0]), []).append(r[1])
+
+        if "identifiers" in tables:
+            for r in con.execute(
+                f"SELECT book, type, val FROM identifiers "
+                f"WHERE book IN ({placeholders}) ORDER BY type ASC, val ASC",
+                chunk,
+            ).fetchall():
+                identifiers_by_book.setdefault(int(r[0]), []).append(
+                    {"type": r[1], "val": r[2]}
+                )
+
+        for label in ("sorted", "cleaned", "shelf"):
+            meta = cc_map.get(label)
+            if not meta:
+                continue
+            vtable = meta["value_table"]
+            ltable = meta["link_table"]
+            if ltable:
+                cc_rows = con.execute(
+                    f'SELECT l.book, v.value FROM "{ltable}" l '
+                    f'JOIN "{vtable}" v ON v.id = l.value '
+                    f"WHERE l.book IN ({placeholders}) ORDER BY l.id ASC",
+                    chunk,
+                ).fetchall()
+            else:
+                cc_rows = con.execute(
+                    f'SELECT book, value FROM "{vtable}" WHERE book IN ({placeholders})',
+                    chunk,
+                ).fetchall()
+            for r in cc_rows:
+                bid = int(r[0])
+                val = r[1]
+                if val is None:
+                    continue
+                if label in ("sorted", "cleaned"):
+                    cc_values[label][bid] = bool(val)
+                else:
+                    cc_values[label].setdefault(bid, str(val))
+
+    summaries = []
+    for bid in book_ids:
+        bid_int = int(bid)
+        row = books_by_id.get(bid_int)
+        if row is None:
+            continue
+        summaries.append({
+            "id": bid_int,
+            "title": row["title"],
+            "authors": authors_by_book.get(bid_int, []),
+            "series": series_by_book.get(bid_int),
+            "series_index": row["series_index"],
+            "tags": tags_by_book.get(bid_int, []),
+            "formats": formats_by_book.get(bid_int, []),
+            "has_cover": bool(row["has_cover"]),
+            "timestamp": row["timestamp"],
+            "pubdate": row["pubdate"],
+            "path": row["path"],
+            "custom_columns": {
+                "sorted": cc_values["sorted"].get(bid_int),
+                "cleaned": cc_values["cleaned"].get(bid_int),
+                "shelf": cc_values["shelf"].get(bid_int),
+            },
+            "identifiers": identifiers_by_book.get(bid_int, []),
+        })
+    return summaries
+
+
+def _query_metadata_db_hydrate_books(metadata_path: str, book_ids: list) -> list:
+    """Hydrate compact summaries for a list of book IDs in one read-only metadata.db snapshot."""
+    import sqlite3
+    from contextlib import closing
+    from pathlib import Path
+
+    if not book_ids:
+        return []
+    src_uri = Path(metadata_path).resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(src_uri, uri=True, timeout=5.0, isolation_level=None)) as con:
+        con.execute("PRAGMA query_only = ON;")
+        con.execute("PRAGMA busy_timeout = 5000;")
+        con.row_factory = sqlite3.Row
+        con.execute("BEGIN DEFERRED;")
+        try:
+            return _hydrate_compact_books(con, book_ids)
+        finally:
+            try:
+                con.execute("ROLLBACK;")
+            except sqlite3.Error:
+                pass
+
+
+def _query_metadata_db_filter(metadata_path: str, filters: dict) -> dict:
+    """Filter books across metadata.db in one read-only snapshot using strictly parameterized SQL."""
+    import sqlite3
+    from contextlib import closing
+    from pathlib import Path
+
+    limit = int(filters["limit"])
+    offset = int(filters["offset"])
+    shelf_book_ids = filters.get("book_ids")
+    if shelf_book_ids is not None and not shelf_book_ids:
+        return {"total": 0, "limit": limit, "offset": offset, "books": []}
+
+    order_map = {
+        "timestamp_desc": "b.timestamp DESC, b.id DESC",
+        "id_desc": "b.id DESC",
+        "id_asc": "b.id ASC",
+        "title_asc": "b.title COLLATE NOCASE ASC, b.id ASC",
+    }
+    order_sql = order_map[filters["order"]]
+
+    src_uri = Path(metadata_path).resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(src_uri, uri=True, timeout=5.0, isolation_level=None)) as con:
+        con.execute("PRAGMA query_only = ON;")
+        con.execute("PRAGMA busy_timeout = 5000;")
+        con.row_factory = sqlite3.Row
+        con.execute("BEGIN DEFERRED;")
+        try:
+            tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            cc_map = _resolve_custom_column_map(con, tables)
+            where_clauses = []
+            params = []
+
+            filter_shelf_in_python = False
+            shelf_id_set = None
+            if shelf_book_ids is not None:
+                unique_shelf_ids = list(dict.fromkeys(int(bid) for bid in shelf_book_ids))
+                if len(unique_shelf_ids) <= 900:
+                    placeholders = ",".join("?" for _ in unique_shelf_ids)
+                    where_clauses.append(f"b.id IN ({placeholders})")
+                    params.extend(unique_shelf_ids)
+                else:
+                    filter_shelf_in_python = True
+                    shelf_id_set = set(unique_shelf_ids)
+
+            if filters.get("shelf") is not None:
+                meta = cc_map.get("shelf")
+                if not meta:
+                    return {"total": 0, "limit": limit, "offset": offset, "books": []}
+                if meta["link_table"]:
+                    where_clauses.append(
+                        f'EXISTS (SELECT 1 FROM "{meta["link_table"]}" cc_l '
+                        f'JOIN "{meta["value_table"]}" cc_v ON cc_v.id = cc_l.value '
+                        f"WHERE cc_l.book = b.id AND cc_v.value = ?)"
+                    )
+                else:
+                    where_clauses.append(
+                        f'EXISTS (SELECT 1 FROM "{meta["value_table"]}" cc_v '
+                        f"WHERE cc_v.book = b.id AND cc_v.value = ?)"
+                    )
+                params.append(filters["shelf"])
+
+            for flag_label in ("sorted", "cleaned"):
+                desired = filters.get(flag_label)
+                if desired is None:
+                    continue
+                meta = cc_map.get(flag_label)
+                if not meta:
+                    if desired == "null":
+                        continue
+                    return {"total": 0, "limit": limit, "offset": offset, "books": []}
+                vtable = meta["value_table"]
+                if desired is True:
+                    where_clauses.append(
+                        f'EXISTS (SELECT 1 FROM "{vtable}" cc_v WHERE cc_v.book = b.id AND cc_v.value = 1)'
+                    )
+                elif desired is False:
+                    where_clauses.append(
+                        f'EXISTS (SELECT 1 FROM "{vtable}" cc_v WHERE cc_v.book = b.id AND cc_v.value = 0)'
+                    )
+                else:
+                    where_clauses.append(
+                        f'NOT EXISTS (SELECT 1 FROM "{vtable}" cc_v WHERE cc_v.book = b.id AND cc_v.value IS NOT NULL)'
+                    )
+
+            tags = filters.get("tags") or []
+            if tags:
+                if "tags" not in tables or "books_tags_link" not in tables:
+                    return {"total": 0, "limit": limit, "offset": offset, "books": []}
+                for tag_name in tags:
+                    where_clauses.append(
+                        "EXISTS (SELECT 1 FROM books_tags_link btl "
+                        "JOIN tags tg ON tg.id = btl.tag "
+                        "WHERE btl.book = b.id AND LOWER(tg.name) = LOWER(?))"
+                    )
+                    params.append(tag_name)
+
+            exclude_tags = filters.get("exclude_tags") or []
+            if exclude_tags and "tags" in tables and "books_tags_link" in tables:
+                for tag_name in exclude_tags:
+                    where_clauses.append(
+                        "NOT EXISTS (SELECT 1 FROM books_tags_link btl "
+                        "JOIN tags tg ON tg.id = btl.tag "
+                        "WHERE btl.book = b.id AND LOWER(tg.name) = LOWER(?))"
+                    )
+                    params.append(tag_name)
+
+            formats = filters.get("formats") or []
+            if formats:
+                if "data" not in tables:
+                    return {"total": 0, "limit": limit, "offset": offset, "books": []}
+                upper_formats = [f.upper() for f in formats]
+                placeholders = ",".join("?" for _ in upper_formats)
+                where_clauses.append(
+                    f"EXISTS (SELECT 1 FROM data d WHERE d.book = b.id AND UPPER(d.format) IN ({placeholders}))"
+                )
+                params.extend(upper_formats)
+
+            search = filters.get("search")
+            if search:
+                escaped = search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                pattern = f"%{escaped}%"
+                if "authors" in tables and "books_authors_link" in tables:
+                    where_clauses.append(
+                        "(LOWER(b.title) LIKE LOWER(?) ESCAPE '\\' "
+                        "OR EXISTS (SELECT 1 FROM books_authors_link bal "
+                        "JOIN authors a ON a.id = bal.author "
+                        "WHERE bal.book = b.id AND LOWER(a.name) LIKE LOWER(?) ESCAPE '\\'))"
+                    )
+                    params.extend([pattern, pattern])
+                else:
+                    where_clauses.append("LOWER(b.title) LIKE LOWER(?) ESCAPE '\\'")
+                    params.append(pattern)
+
+            if filters.get("missing_cover"):
+                book_cols = {c[1] for c in con.execute('PRAGMA table_info("books")').fetchall()}
+                if "has_cover" in book_cols:
+                    where_clauses.append("(b.has_cover = 0 OR b.has_cover IS NULL)")
+
+            if filters.get("missing_description") and "comments" in tables:
+                where_clauses.append(
+                    "NOT EXISTS (SELECT 1 FROM comments c WHERE c.book = b.id AND TRIM(COALESCE(c.text, '')) != '')"
+                )
+
+            where_sql = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
+
+            if filter_shelf_in_python:
+                matched_rows = con.execute(
+                    f"SELECT b.id FROM books b {where_sql} ORDER BY {order_sql}",
+                    params,
+                ).fetchall()
+                matched_ids = [int(r[0]) for r in matched_rows if int(r[0]) in shelf_id_set]
+                total = len(matched_ids)
+                page_ids = matched_ids[offset:offset + limit]
+            else:
+                total = int(
+                    con.execute(f"SELECT COUNT(*) FROM books b {where_sql}", params).fetchone()[0] or 0
+                )
+                page_rows = con.execute(
+                    f"SELECT b.id FROM books b {where_sql} ORDER BY {order_sql} LIMIT ? OFFSET ?",
+                    params + [limit, offset],
+                ).fetchall()
+                page_ids = [int(r[0]) for r in page_rows]
+
+            books = _hydrate_compact_books(con, page_ids, tables=tables, cc_map=cc_map)
+            return {"total": total, "limit": limit, "offset": offset, "books": books}
+        finally:
+            try:
+                con.execute("ROLLBACK;")
+            except sqlite3.Error:
+                pass
+
+
+@admi.route("/admin/db/shelves", methods=["GET"])
+@user_login_required
+@admin_required
+def admin_metadata_db_shelves():
+    """Return public and user-owned shelves with book counts from app.db."""
+    import sqlite3
+
+    app_db_path = ub.app_DB_path
+    if not app_db_path or not os.path.isfile(app_db_path):
+        abort(404)
+    if request.method == "HEAD":
+        return Response(b"", status=200, mimetype="application/json", headers={"Cache-Control": "no-store"})
+    all_users = _parse_truthy_param(request.args.get("all_users"))
+    try:
+        shelves = _run_db_query_off_loop(
+            _query_app_db_shelves, app_db_path, int(current_user.id), all_users
+        )
+    except sqlite3.OperationalError as e:
+        if _is_sqlite_busy_error(e):
+            log.warning("app.db shelves query busy/unavailable: %s", e)
+            return Response(
+                json.dumps({"error": "database busy"}),
+                status=503,
+                mimetype="application/json",
+                headers={"Retry-After": "1", "Cache-Control": "no-store"},
+            )
+        log.error("Failed to query app.db shelves: %s", e)
+        abort(500)
+    except Exception as e:
+        log.error("Failed to query app.db shelves: %s", e)
+        abort(500)
+    return _json_response({"shelves": shelves})
+
+
+@admi.route("/admin/db/shelf/<int(signed=True):shelf_id>/books", methods=["GET"])
+@user_login_required
+@admin_required
+def admin_metadata_db_shelf_books(shelf_id):
+    """Return paginated compact book summaries for a visible shelf."""
+    import sqlite3
+
+    if shelf_id <= 0:
+        if request.method == "HEAD":
+            return Response(b"", status=404, mimetype="application/json", headers={"Cache-Control": "no-store"})
+        return _json_response({"exists": False, "shelf_id": shelf_id}, status=404)
+
+    try:
+        limit = _parse_bounded_int("limit", request.args.get("limit"), default=200, min_value=1, max_value=1000)
+        offset = _parse_bounded_int("offset", request.args.get("offset"), default=0, min_value=0)
+    except ValueError as e:
+        return _json_response({"error": str(e)}, status=400)
+
+    app_db_path = ub.app_DB_path
+    if not app_db_path or not os.path.isfile(app_db_path):
+        abort(404)
+    calibre_dir = config.config_calibre_dir
+    if not calibre_dir:
+        abort(404)
+    metadata_path = os.path.join(calibre_dir, "metadata.db")
+    if not os.path.isfile(metadata_path):
+        abort(404)
+
+    all_users = _parse_truthy_param(request.args.get("all_users"))
+    try:
+        result = _run_db_query_off_loop(
+            _query_app_db_shelf_books, app_db_path, shelf_id, int(current_user.id), all_users
+        )
+    except sqlite3.OperationalError as e:
+        if _is_sqlite_busy_error(e):
+            log.warning("app.db shelf query busy/unavailable for shelf_id=%s: %s", shelf_id, e)
+            if request.method == "HEAD":
+                return Response(
+                    b"", status=503, mimetype="application/json",
+                    headers={"Retry-After": "1", "Cache-Control": "no-store"},
+                )
+            return Response(
+                json.dumps({"error": "database busy"}),
+                status=503,
+                mimetype="application/json",
+                headers={"Retry-After": "1", "Cache-Control": "no-store"},
+            )
+        log.error("Failed to query app.db for shelf_id=%s: %s", shelf_id, e)
+        abort(500)
+    except Exception as e:
+        log.error("Failed to query app.db for shelf_id=%s: %s", shelf_id, e)
+        abort(500)
+
+    if result is None:
+        if request.method == "HEAD":
+            return Response(b"", status=404, mimetype="application/json", headers={"Cache-Control": "no-store"})
+        return _json_response({"exists": False, "shelf_id": shelf_id}, status=404)
+
+    if request.method == "HEAD":
+        return Response(b"", status=200, mimetype="application/json", headers={"Cache-Control": "no-store"})
+
+    shelf_info, all_book_ids = result
+    page_ids = all_book_ids[offset:offset + limit]
+    try:
+        books = _run_db_query_off_loop(_query_metadata_db_hydrate_books, metadata_path, page_ids)
+    except sqlite3.OperationalError as e:
+        if _is_sqlite_busy_error(e):
+            log.warning("metadata.db shelf hydration busy for shelf_id=%s: %s", shelf_id, e)
+            return Response(
+                json.dumps({"error": "database busy"}),
+                status=503,
+                mimetype="application/json",
+                headers={"Retry-After": "1", "Cache-Control": "no-store"},
+            )
+        log.error("Failed to hydrate shelf_id=%s books from metadata.db: %s", shelf_id, e)
+        abort(500)
+    except Exception as e:
+        log.error("Failed to hydrate shelf_id=%s books from metadata.db: %s", shelf_id, e)
+        abort(500)
+
+    return _json_response({
+        "exists": True,
+        "shelf": shelf_info,
+        "total": len(all_book_ids),
+        "limit": limit,
+        "offset": offset,
+        "books": books,
+    })
+
+
+@admi.route("/admin/db/query", methods=["GET"])
+@user_login_required
+@admin_required
+def admin_metadata_db_query():
+    """Return paginated read-only filtered book summaries across metadata.db and optionally app.db."""
+    import sqlite3
+
+    try:
+        limit = _parse_bounded_int("limit", request.args.get("limit"), default=100, min_value=1, max_value=1000)
+        offset = _parse_bounded_int("offset", request.args.get("offset"), default=0, min_value=0)
+        order = (request.args.get("order") or "timestamp_desc").strip().lower()
+        if order not in ("timestamp_desc", "id_desc", "id_asc", "title_asc"):
+            raise ValueError("invalid order parameter: expected timestamp_desc, id_desc, id_asc, or title_asc")
+
+        raw_shelf_id = request.args.get("shelf_id")
+        shelf_id = None
+        if raw_shelf_id is not None and str(raw_shelf_id).strip() != "":
+            try:
+                shelf_id = int(str(raw_shelf_id).strip())
+            except (TypeError, ValueError):
+                raise ValueError("invalid shelf_id parameter: expected integer")
+
+        raw_sorted = request.args.get("sorted")
+        sorted_filter = _parse_tri_bool_param("sorted", raw_sorted) if raw_sorted is not None and str(raw_sorted).strip() != "" else None
+        raw_cleaned = request.args.get("cleaned")
+        cleaned_filter = _parse_tri_bool_param("cleaned", raw_cleaned) if raw_cleaned is not None and str(raw_cleaned).strip() != "" else None
+    except ValueError as e:
+        return _json_response({"error": str(e)}, status=400)
+
+    shelf_book_ids = None
+    all_users = _parse_truthy_param(request.args.get("all_users"))
+    if shelf_id is not None:
+        if shelf_id <= 0:
+            if request.method == "HEAD":
+                return Response(b"", status=404, mimetype="application/json", headers={"Cache-Control": "no-store"})
+            return _json_response({"exists": False, "shelf_id": shelf_id}, status=404)
+        app_db_path = ub.app_DB_path
+        if not app_db_path or not os.path.isfile(app_db_path):
+            abort(404)
+        try:
+            shelf_res = _run_db_query_off_loop(
+                _query_app_db_shelf_books, app_db_path, shelf_id, int(current_user.id), all_users
+            )
+        except sqlite3.OperationalError as e:
+            if _is_sqlite_busy_error(e):
+                log.warning("app.db shelf filter busy/unavailable for shelf_id=%s: %s", shelf_id, e)
+                if request.method == "HEAD":
+                    return Response(
+                        b"", status=503, mimetype="application/json",
+                        headers={"Retry-After": "1", "Cache-Control": "no-store"},
+                    )
+                return Response(
+                    json.dumps({"error": "database busy"}),
+                    status=503,
+                    mimetype="application/json",
+                    headers={"Retry-After": "1", "Cache-Control": "no-store"},
+                )
+            log.error("Failed to query app.db for shelf_id=%s: %s", shelf_id, e)
+            abort(500)
+        except Exception as e:
+            log.error("Failed to query app.db for shelf_id=%s: %s", shelf_id, e)
+            abort(500)
+        if shelf_res is None:
+            if request.method == "HEAD":
+                return Response(b"", status=404, mimetype="application/json", headers={"Cache-Control": "no-store"})
+            return _json_response({"exists": False, "shelf_id": shelf_id}, status=404)
+        _, shelf_book_ids = shelf_res
+
+    calibre_dir = config.config_calibre_dir
+    if not calibre_dir:
+        abort(404)
+    metadata_path = os.path.join(calibre_dir, "metadata.db")
+    if not os.path.isfile(metadata_path):
+        abort(404)
+
+    if request.method == "HEAD":
+        return Response(b"", status=200, mimetype="application/json", headers={"Cache-Control": "no-store"})
+
+    shelf_col_raw = request.args.get("shelf")
+    shelf_col = str(shelf_col_raw).strip() if shelf_col_raw is not None and str(shelf_col_raw).strip() != "" else None
+    search_raw = request.args.get("search")
+    search = str(search_raw).strip() if search_raw is not None and str(search_raw).strip() != "" else None
+
+    filters = {
+        "limit": limit,
+        "offset": offset,
+        "order": order,
+        "book_ids": shelf_book_ids,
+        "shelf": shelf_col,
+        "sorted": sorted_filter,
+        "cleaned": cleaned_filter,
+        "tags": _parse_list_params(request.args, "tag"),
+        "exclude_tags": _parse_list_params(request.args, "exclude_tag"),
+        "formats": _parse_list_params(request.args, "format"),
+        "search": search,
+        "missing_cover": _parse_truthy_param(request.args.get("missing_cover")),
+        "missing_description": _parse_truthy_param(request.args.get("missing_description")),
+    }
+    try:
+        payload = _run_db_query_off_loop(_query_metadata_db_filter, metadata_path, filters)
+    except sqlite3.OperationalError as e:
+        if _is_sqlite_busy_error(e):
+            log.warning("metadata.db filter query busy/unavailable: %s", e)
+            return Response(
+                json.dumps({"error": "database busy"}),
+                status=503,
+                mimetype="application/json",
+                headers={"Retry-After": "1", "Cache-Control": "no-store"},
+            )
+        log.error("Failed to query metadata.db filter: %s", e)
+        abort(500)
+    except Exception as e:
+        log.error("Failed to query metadata.db filter: %s", e)
+        abort(500)
+    return _json_response(payload)
+
+
 @admi.route("/get_update_status", methods=['GET'])
 @user_login_required
 @admin_required
