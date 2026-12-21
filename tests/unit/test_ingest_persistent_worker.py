@@ -52,6 +52,7 @@ def test_worker_reuses_warm_runtime_and_releases_lock_per_job(monkeypatch, tmp_p
 
     monkeypatch.setattr(ip, "ProcessLock", TrackingLock)
     monkeypatch.setattr(ip, "initialize_runtime", lambda: init_calls.append("init") or True)
+    monkeypatch.setattr(ip, "_refresh_worker_job_state", lambda: None)
     monkeypatch.setattr(ip, "main", lambda fp: processed.append(fp) or 0)
 
     f1 = tmp_path / "book1.epub"
@@ -114,6 +115,94 @@ def test_worker_rejects_malformed_json_without_crashing(monkeypatch):
     assert ip._handle_worker_request(b"{}") == (1, False)
 
 
+def test_prepare_unix_socket_refuses_to_unlink_regular_file(monkeypatch, tmp_path):
+    ip = _import_ingest_processor(monkeypatch)
+    regular = tmp_path / "important.txt"
+    regular.write_text("do not delete", encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="non-socket"):
+        ip._prepare_unix_socket_path(str(regular))
+    assert regular.exists()
+    assert regular.read_text(encoding="utf-8") == "do not delete"
+
+
+def test_worker_refreshes_cps_db_on_library_change_and_cleans_sessions_on_error(monkeypatch, tmp_path):
+    ip = _import_ingest_processor(monkeypatch)
+    lib1 = tmp_path / "lib1"
+    lib2 = tmp_path / "lib2"
+    lib1.mkdir()
+    lib2.mkdir()
+    (lib1 / "metadata.db").write_bytes(b"db1")
+    (lib2 / "metadata.db").write_bytes(b"db2")
+
+    events = []
+
+    class FakeFactory:
+        @staticmethod
+        def remove():
+            events.append("session_remove")
+
+    class FakeCalibreDB:
+        session_factory = FakeFactory
+        engine = object()
+
+        @classmethod
+        def dispose(cls):
+            events.append("dispose")
+            cls.session_factory = None
+            cls.engine = None
+
+    def fake_init_db(_app_db_path):
+        events.append(("init_db", cfg.config_calibre_dir))
+        FakeCalibreDB.session_factory = FakeFactory
+        FakeCalibreDB.engine = object()
+        return True
+
+    cfg = SimpleNamespace(config_calibre_dir=str(lib1))
+    monkeypatch.setattr(ip, "_CPS_AVAILABLE", True)
+    monkeypatch.setattr(ip, "_GDRIVE_AVAILABLE", False)
+    monkeypatch.setattr(ip, "_cps_config", cfg)
+    monkeypatch.setattr(ip, "_worker_calibre_db_cls", FakeCalibreDB)
+    monkeypatch.setattr(ip, "_worker_init_calibre_db", fake_init_db)
+    monkeypatch.setattr(ip, "_worker_cps_db_state", None)
+    monkeypatch.setattr(ip, "_load_cps_settings_from_app_db", lambda: None)
+    monkeypatch.setattr(ip, "_ensure_processed_books_dirs", lambda: None)
+    monkeypatch.setattr(ip, "_load_backup_destinations", lambda: None)
+
+    # First refresh initializes lib1
+    ip._refresh_worker_job_state()
+    assert ("init_db", str(lib1)) in events
+
+    # Second refresh with unchanged lib1/inode does NOT dispose/re-init
+    events.clear()
+    ip._refresh_worker_job_state()
+    assert events == []
+
+    # Switching library dir to lib2 MUST dispose and re-init
+    cfg.config_calibre_dir = str(lib2)
+    ip._refresh_worker_job_state()
+    assert events == ["dispose", ("init_db", str(lib2))]
+
+    # Even when main() raises, _handle_worker_request must still remove CPS scoped session
+    events.clear()
+    book = tmp_path / "err.epub"
+    book.write_bytes(b"x")
+
+    class OkLock:
+        def acquire(self, timeout=5):
+            return True
+
+        def release(self):
+            events.append("lock_release")
+
+    monkeypatch.setattr(ip, "ProcessLock", OkLock)
+    monkeypatch.setattr(ip, "main", lambda fp: (_ for _ in ()).throw(RuntimeError("boom")))
+    rc, counted = ip._handle_worker_request(json.dumps({"filepath": str(book)}).encode("utf-8"))
+    assert (rc, counted) == (1, True)
+    assert "session_remove" in events
+    assert "lock_release" in events
+
+
 @pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="AF_UNIX required for socket round-trip test")
 def test_worker_unix_socket_round_trip_and_max_jobs_recycle(monkeypatch, tmp_path):
     ip = _import_ingest_processor(monkeypatch)
@@ -121,6 +210,7 @@ def test_worker_unix_socket_round_trip_and_max_jobs_recycle(monkeypatch, tmp_pat
 
     monkeypatch.setattr(ip, "initialize_worker_runtime", lambda: None)
     monkeypatch.setattr(ip.signal, "signal", lambda *a, **k: None)
+    monkeypatch.setattr(ip.os, "setsid", lambda: None, raising=False)
 
     seen = []
 
@@ -139,6 +229,15 @@ def test_worker_unix_socket_round_trip_and_max_jobs_recycle(monkeypatch, tmp_pat
     while not os.path.exists(sock_path) and time.monotonic() < deadline:
         time.sleep(0.05)
     assert os.path.exists(sock_path)
+
+    # Request without required trailing newline must be rejected (exit_code=1, not counted)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(5.0)
+        s.connect(sock_path)
+        s.sendall(json.dumps({"filepath": "/ingest/no_newline.epub"}).encode("utf-8"))
+        s.shutdown(socket.SHUT_WR)
+        resp = json.loads(s.recv(4096).decode("utf-8"))
+        assert resp == {"exit_code": 1}
 
     for idx in (1, 2):
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
