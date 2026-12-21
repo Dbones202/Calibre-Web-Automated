@@ -345,9 +345,9 @@ stop_ingest_worker() {
                         fi
                 fi
                 wait "$wpid" 2>/dev/null || true
-        fi
-        if [ -S "$INGEST_WORKER_SOCKET" ]; then
-                rm -f "$INGEST_WORKER_SOCKET" 2>/dev/null || true
+                if [ -S "$INGEST_WORKER_SOCKET" ]; then
+                        rm -f "$INGEST_WORKER_SOCKET" 2>/dev/null || true
+                fi
         fi
 }
 
@@ -401,8 +401,8 @@ try:
 
     s.settimeout(raw_timeout)
     payload = (json.dumps({"filepath": filepath}) + "\n").encode("utf-8")
-    s.sendall(payload)
     submitted = True
+    s.sendall(payload)
 
     buf = bytearray()
     while len(buf) < 65536:

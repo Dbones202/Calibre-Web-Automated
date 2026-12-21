@@ -145,17 +145,23 @@ def test_worker_refreshes_cps_db_on_library_change_and_cleans_sessions_on_error(
     class FakeCalibreDB:
         session_factory = FakeFactory
         engine = object()
+        _init = True
 
         @classmethod
         def dispose(cls):
+            # Real CalibreDB.dispose() leaves class-level session_factory non-None!
             events.append("dispose")
-            cls.session_factory = None
             cls.engine = None
 
     def fake_init_db(_app_db_path):
+        # Real init_calibre_db_from_app_db() short-circuits if session_factory is still set!
+        if FakeCalibreDB.session_factory is not None:
+            events.append("short_circuited_stale")
+            return True
         events.append(("init_db", cfg.config_calibre_dir))
         FakeCalibreDB.session_factory = FakeFactory
         FakeCalibreDB.engine = object()
+        FakeCalibreDB._init = True
         return True
 
     cfg = SimpleNamespace(config_calibre_dir=str(lib1))
