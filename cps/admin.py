@@ -2140,8 +2140,7 @@ def download_metadata_db_snapshot():
             headers={"Retry-After": "2", "Cache-Control": "no-store"},
         )
 
-    fd, tmp_path = tempfile.mkstemp(prefix="cwa_metadata_snapshot_", suffix=".db")
-    os.close(fd)
+    tmp_path = None
     cleaned = False
 
     def _cleanup():
@@ -2149,12 +2148,18 @@ def download_metadata_db_snapshot():
         if cleaned:
             return
         cleaned = True
-        try:
-            os.remove(tmp_path)
-        except OSError:
-            pass
+        if tmp_path:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
     try:
+        fd, tmp_path = tempfile.mkstemp(prefix="cwa_metadata_snapshot_", suffix=".db")
+        try:
+            os.close(fd)
+        except Exception:
+            pass
         _run_snapshot_in_worker(metadata_path, tmp_path)
     except TimeoutError as e:
         _cleanup()

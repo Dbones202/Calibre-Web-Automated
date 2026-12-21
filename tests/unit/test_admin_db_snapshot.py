@@ -182,3 +182,31 @@ def test_concurrent_snapshot_returns_503_retry_after(tmp_path):
         assert resp.headers.get("Retry-After") == "2"
     finally:
         ns["_SNAPSHOT_SEMAPHORE"].release()
+
+
+def test_mkstemp_failure_releases_semaphore_for_subsequent_requests(tmp_path, monkeypatch):
+    src_db = tmp_path / "metadata.db"
+    with closing(sqlite3.connect(src_db)) as con:
+        con.execute("CREATE TABLE books (id INTEGER PRIMARY KEY)")
+        con.commit()
+
+    ns = _load_snapshot_symbols(tmp_path, request_method="GET")
+    real_mkstemp = tempfile.mkstemp
+    call_count = {"n": 0}
+
+    def flaky_mkstemp(*args, **kwargs):
+        call_count["n"] += 1
+        if call_count["n"] == 1:
+            raise OSError("No space left on device")
+        return real_mkstemp(*args, **kwargs)
+
+    monkeypatch.setattr(tempfile, "mkstemp", flaky_mkstemp)
+
+    # First call fails during temp-file allocation -> aborts with 500, MUST release semaphore
+    with pytest.raises(RuntimeError, match="abort\\(500\\)"):
+        ns["download_metadata_db_snapshot"]()
+
+    # Second call must succeed with 200 (not permanently stuck at 503!)
+    resp = ns["download_metadata_db_snapshot"]()
+    assert resp.status_code == 200
+    resp.close()
