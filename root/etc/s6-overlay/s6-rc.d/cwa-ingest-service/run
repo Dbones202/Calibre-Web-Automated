@@ -277,14 +277,127 @@ is_recent_duplicate_event() {
         [ "$previous_stat" = "$current_stat" ]
 }
 
+INGEST_WORKER_SOCKET="${CWA_INGEST_WORKER_SOCKET:-/tmp/cwa_ingest_worker.sock}"
+INGEST_WORKER_PID_FILE="${CWA_INGEST_WORKER_PID_FILE:-/tmp/cwa_ingest_worker.pid}"
+INGEST_WORKER_MAX_JOBS="${CWA_INGEST_WORKER_MAX_JOBS:-200}"
+INGEST_PERSISTENT_WORKER="${CWA_INGEST_PERSISTENT_WORKER:-true}"
+
+is_persistent_worker_enabled() {
+        local val="${INGEST_PERSISTENT_WORKER,,}"
+        [ "$val" = "true" ] || [ "$val" = "1" ] || [ "$val" = "yes" ] || [ "$val" = "on" ]
+}
+
+stop_ingest_worker() {
+        local wpid=""
+        if [ -f "$INGEST_WORKER_PID_FILE" ]; then
+                wpid=$(cat "$INGEST_WORKER_PID_FILE" 2>/dev/null || true)
+                rm -f "$INGEST_WORKER_PID_FILE" 2>/dev/null || true
+        fi
+        if [ -n "$wpid" ] && kill -0 "$wpid" 2>/dev/null; then
+                kill "$wpid" 2>/dev/null || true
+                local tries=0
+                while kill -0 "$wpid" 2>/dev/null && [ $tries -lt 20 ]; do
+                        sleep 0.1
+                        tries=$((tries + 1))
+                done
+                if kill -0 "$wpid" 2>/dev/null; then
+                        kill -9 "$wpid" 2>/dev/null || true
+                fi
+        fi
+        rm -f "$INGEST_WORKER_SOCKET" 2>/dev/null || true
+}
+
+ensure_ingest_worker_running() {
+        local wpid=""
+        if [ -f "$INGEST_WORKER_PID_FILE" ]; then
+                wpid=$(cat "$INGEST_WORKER_PID_FILE" 2>/dev/null || true)
+        fi
+        if [ -n "$wpid" ] && kill -0 "$wpid" 2>/dev/null && [ -S "$INGEST_WORKER_SOCKET" ]; then
+                return 0
+        fi
+        stop_ingest_worker
+        python3 /app/calibre-web-automated/scripts/ingest_processor.py --worker \
+                --socket "$INGEST_WORKER_SOCKET" \
+                --max-jobs "$INGEST_WORKER_MAX_JOBS" &
+        wpid=$!
+        printf '%s\n' "$wpid" > "$INGEST_WORKER_PID_FILE"
+        local waited=0
+        while [ $waited -lt 150 ]; do
+                if [ -S "$INGEST_WORKER_SOCKET" ] && kill -0 "$wpid" 2>/dev/null; then
+                        return 0
+                fi
+                if ! kill -0 "$wpid" 2>/dev/null; then
+                        rm -f "$INGEST_WORKER_PID_FILE" 2>/dev/null || true
+                        return 1
+                fi
+                sleep 0.1
+                waited=$((waited + 1))
+        done
+        stop_ingest_worker
+        return 1
+}
+
+dispatch_to_ingest_worker() {
+        local safety_timeout="$1"
+        local filepath="$2"
+        python3 -S - "$INGEST_WORKER_SOCKET" "$filepath" "$safety_timeout" <<'PY'
+import json, socket, sys
+
+sock_path, filepath, raw_timeout = sys.argv[1], sys.argv[2], float(sys.argv[3])
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(raw_timeout)
+try:
+    s.connect(sock_path)
+    s.sendall((json.dumps({"filepath": filepath}) + "\n").encode("utf-8"))
+    buf = bytearray()
+    while len(buf) < 65536:
+        chunk = s.recv(4096)
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if b"\n" in chunk:
+            break
+    if not buf:
+        sys.exit(125)
+    data = json.loads(bytes(buf).decode("utf-8"))
+    sys.exit(int(data.get("exit_code", 1)))
+except socket.timeout:
+    sys.exit(124)
+except OSError:
+    sys.exit(125)
+finally:
+    try:
+        s.close()
+    except Exception:
+        pass
+PY
+}
+
 run_processor_with_timeout() {
         local safety_timeout="$1"
         local filepath="$2"
         if [ -n "${CWA_INGEST_PROCESSOR_CMD:-}" ]; then
                 timeout "$safety_timeout" "$CWA_INGEST_PROCESSOR_CMD" "$filepath"
-        else
-                timeout "$safety_timeout" python3 /app/calibre-web-automated/scripts/ingest_processor.py "$filepath"
+                return $?
         fi
+        if is_persistent_worker_enabled; then
+                if ensure_ingest_worker_running; then
+                        dispatch_to_ingest_worker "$safety_timeout" "$filepath"
+                        local worker_rc=$?
+                        if [ $worker_rc -eq 124 ]; then
+                                # Safety timeout hit: kill wedged worker so next file gets a clean process
+                                stop_ingest_worker
+                                return 124
+                        elif [ $worker_rc -ne 125 ]; then
+                                return $worker_rc
+                        fi
+                        echo "[cwa-ingest-service] WARN: Persistent worker connection failed; falling back to one-shot processor"
+                        stop_ingest_worker
+                else
+                        echo "[cwa-ingest-service] WARN: Persistent worker failed to start; falling back to one-shot processor"
+                fi
+        fi
+        timeout "$safety_timeout" python3 /app/calibre-web-automated/scripts/ingest_processor.py "$filepath"
 }
 
 has_processing_markers() {
@@ -394,6 +507,7 @@ post_batch_follow_up_loop() {
 POST_BATCH_FOLLOW_UP_PID=""
 
 cleanup_background_jobs() {
+        stop_ingest_worker
         if [ -n "$POST_BATCH_FOLLOW_UP_PID" ]; then
                 kill "$POST_BATCH_FOLLOW_UP_PID" 2>/dev/null || true
                 wait "$POST_BATCH_FOLLOW_UP_PID" 2>/dev/null || true
