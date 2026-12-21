@@ -66,6 +66,7 @@ def _load_api(calibre_dir, app_db_path, user_id=1, request_method="GET", args=No
         "_query_app_db_shelf_books",
         "_resolve_custom_column_map",
         "_hydrate_compact_books",
+        "_query_metadata_db_shelf_books",
         "_query_metadata_db_hydrate_books",
         "_query_metadata_db_filter",
         "admin_metadata_db_shelves",
@@ -74,7 +75,11 @@ def _load_api(calibre_dir, app_db_path, user_id=1, request_method="GET", args=No
     }
     nodes = []
     for n in tree.body:
-        if isinstance(n, ast.FunctionDef) and n.name in wanted:
+        if isinstance(n, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "_SQLITE_MAX_INT" for t in n.targets
+        ):
+            nodes.append(n)
+        elif isinstance(n, ast.FunctionDef) and n.name in wanted:
             nodes.append(
                 ast.FunctionDef(
                     name=n.name,
@@ -431,3 +436,145 @@ def test_busy_503_vs_schema_error_500(tmp_path):
         ns_bad["admin_metadata_db_shelves"]()
     with pytest.raises(RuntimeError, match="abort\\(500\\)"):
         ns_bad["admin_metadata_db_query"]()
+
+
+def test_shelf_books_filters_stale_ids_before_total_and_paging(tmp_path):
+    app_db = tmp_path / "app.db"
+    meta_db = tmp_path / "metadata.db"
+    _seed_app_db(app_db)
+    _seed_metadata_db(meta_db)
+
+    with closing(sqlite3.connect(meta_db)) as con:
+        con.executemany(
+            "INSERT INTO books VALUES (?, ?, 1.0, 0, '2026-01-01 00:00:00', '2026-01-01', ?)",
+            [(1000 + i, f"Book {i}", f"Author/Book {i} ({1000 + i})") for i in range(1201)],
+        )
+        con.commit()
+
+    with closing(sqlite3.connect(app_db)) as con:
+        con.execute("INSERT INTO shelf VALUES (50, 'Large With Stale', 1, 1)")
+        # Position 0 is a stale/deleted book ID (999999), followed by 1201 live books in reverse order
+        rows = [(100, 999999, 0, 50)]
+        rows.extend((101 + i, 2200 - i, i + 1, 50) for i in range(1201))
+        con.executemany("INSERT INTO book_shelf_link VALUES (?, ?, ?, ?)", rows)
+        con.commit()
+
+    ns = _load_api(tmp_path, app_db, user_id=1, args={"limit": "1", "offset": "0"})
+    resp = ns["admin_metadata_db_shelf_books"](50)
+    assert resp.status_code == 200
+    data = json.loads(resp.body)
+    assert data["total"] == 1201
+    assert [b["id"] for b in data["books"]] == [2200]
+
+
+def test_out_of_range_int64_params_and_shelf_ids(tmp_path):
+    app_db = tmp_path / "app.db"
+    meta_db = tmp_path / "metadata.db"
+    _seed_app_db(app_db)
+    _seed_metadata_db(meta_db)
+    too_big = 2 ** 63
+
+    # offset = 2**63 -> 400 on both shelf books and query
+    ns_off = _load_api(tmp_path, app_db, user_id=1, args={"offset": str(too_big)})
+    for resp in (ns_off["admin_metadata_db_shelf_books"](1), ns_off["admin_metadata_db_query"]()):
+        assert resp.status_code == 400
+        assert "error" in json.loads(resp.body)
+
+    # shelf_id = 2**63 -> 404 JSON on both shelf books and query
+    ns_sid = _load_api(tmp_path, app_db, user_id=1, args={"shelf_id": str(too_big)})
+    r_shelf = ns_sid["admin_metadata_db_shelf_books"](too_big)
+    assert r_shelf.status_code == 404
+    assert json.loads(r_shelf.body) == {"exists": False, "shelf_id": too_big}
+    r_query = ns_sid["admin_metadata_db_query"]()
+    assert r_query.status_code == 404
+    assert json.loads(r_query.body) == {"exists": False, "shelf_id": too_big}
+
+    # HEAD returns empty 400/404 for the same out-of-range values
+    ns_off_h = _load_api(tmp_path, app_db, user_id=1, request_method="HEAD", args={"offset": str(too_big)})
+    assert ns_off_h["admin_metadata_db_shelf_books"](1).status_code == 400
+    assert ns_off_h["admin_metadata_db_shelf_books"](1).body == b""
+    assert ns_off_h["admin_metadata_db_query"]().status_code == 400
+    assert ns_off_h["admin_metadata_db_query"]().body == b""
+
+    ns_sid_h = _load_api(tmp_path, app_db, user_id=1, request_method="HEAD", args={"shelf_id": str(too_big)})
+    assert ns_sid_h["admin_metadata_db_shelf_books"](too_big).status_code == 404
+    assert ns_sid_h["admin_metadata_db_shelf_books"](too_big).body == b""
+    assert ns_sid_h["admin_metadata_db_query"]().status_code == 404
+    assert ns_sid_h["admin_metadata_db_query"]().body == b""
+
+
+def test_head_checks_db_errors_and_busy_503(tmp_path):
+    app_db = tmp_path / "app.db"
+    meta_db = tmp_path / "metadata.db"
+    _seed_app_db(app_db)
+    _seed_metadata_db(meta_db)
+
+    busy = sqlite3.OperationalError("database is locked")
+    busy.sqlite_errorcode = 5
+    ns_busy = _load_api(tmp_path, app_db, user_id=1, request_method="HEAD")
+    ns_busy["_query_app_db_shelves"] = lambda *a: (_ for _ in ()).throw(busy)
+    ns_busy["_query_metadata_db_shelf_books"] = lambda *a: (_ for _ in ()).throw(busy)
+    ns_busy["_query_metadata_db_filter"] = lambda *a: (_ for _ in ()).throw(busy)
+
+    for resp in (
+        ns_busy["admin_metadata_db_shelves"](),
+        ns_busy["admin_metadata_db_shelf_books"](1),
+        ns_busy["admin_metadata_db_query"](),
+    ):
+        assert resp.status_code == 503
+        assert resp.body == b""
+        assert resp.headers.get("Retry-After") == "1"
+
+    # HEAD with broken metadata.db schema (valid app.db) aborts 500 on shelf books (including empty shelf) and query
+    meta_broken_dir = tmp_path / "meta_broken"
+    meta_broken_dir.mkdir()
+    with closing(sqlite3.connect(meta_broken_dir / "metadata.db")) as con:
+        con.execute("CREATE TABLE unrelated (id INTEGER PRIMARY KEY)")
+        con.commit()
+    ns_meta_bad = _load_api(meta_broken_dir, app_db, user_id=1, request_method="HEAD")
+    with pytest.raises(RuntimeError, match="abort\\(500\\)"):
+        ns_meta_bad["admin_metadata_db_shelf_books"](1)
+    with pytest.raises(RuntimeError, match="abort\\(500\\)"):
+        ns_meta_bad["admin_metadata_db_shelf_books"](4)
+    with pytest.raises(RuntimeError, match="abort\\(500\\)"):
+        ns_meta_bad["admin_metadata_db_query"]()
+
+    # HEAD with broken app.db schema aborts 500 on shelves
+    app_broken = tmp_path / "app_broken.db"
+    with closing(sqlite3.connect(app_broken)) as con:
+        con.execute("CREATE TABLE unrelated (id INTEGER PRIMARY KEY)")
+        con.commit()
+    ns_app_bad = _load_api(tmp_path, app_broken, user_id=1, request_method="HEAD")
+    with pytest.raises(RuntimeError, match="abort\\(500\\)"):
+        ns_app_bad["admin_metadata_db_shelves"]()
+
+
+def test_is_public_requires_exact_one_across_all_routes(tmp_path):
+    app_db = tmp_path / "app.db"
+    meta_db = tmp_path / "metadata.db"
+    _seed_app_db(app_db)
+    _seed_metadata_db(meta_db)
+
+    with closing(sqlite3.connect(app_db)) as con:
+        con.execute("INSERT INTO shelf VALUES (9, 'NonOne Public', 2, 2)")
+        con.execute("INSERT INTO book_shelf_link VALUES (9, 40, 1, 9)")
+        con.commit()
+
+    ns = _load_api(tmp_path, app_db, user_id=1, args={"shelf_id": "9"})
+    shelves = json.loads(ns["admin_metadata_db_shelves"]().body)["shelves"]
+    assert 9 not in [s["id"] for s in shelves]
+    assert ns["admin_metadata_db_shelf_books"](9).status_code == 404
+    assert ns["admin_metadata_db_query"]().status_code == 404
+
+    ns_all = _load_api(tmp_path, app_db, user_id=1, args={"all_users": "yes", "shelf_id": "9"})
+    all_shelves = json.loads(ns_all["admin_metadata_db_shelves"]().body)["shelves"]
+    shelf_9 = next(s for s in all_shelves if s["id"] == 9)
+    assert shelf_9["is_public"] is False
+
+    r_books = ns_all["admin_metadata_db_shelf_books"](9)
+    assert r_books.status_code == 200
+    assert json.loads(r_books.body)["shelf"]["is_public"] is False
+
+    r_query = ns_all["admin_metadata_db_query"]()
+    assert r_query.status_code == 200
+    assert [b["id"] for b in json.loads(r_query.body)["books"]] == [40]
