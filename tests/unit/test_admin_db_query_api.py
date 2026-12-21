@@ -101,7 +101,7 @@ def test_query_routes_require_login_and_admin():
     tree = ast.parse(source, filename=str(ADMIN_PATH))
     for fn_name, route_sub in (
         ("admin_metadata_db_stats", "/admin/db/stats"),
-        ("admin_metadata_db_book", "/admin/db/book/<int:book_id>"),
+        ("admin_metadata_db_book", "/admin/db/book/<int(signed=True):book_id>"),
     ):
         fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == fn_name)
         decorators = [ast.unparse(d) for d in fn.decorator_list]
@@ -177,6 +177,21 @@ def test_stats_empty_library_and_non_busy_operational_error_aborts_500(tmp_path)
     resp = ns["admin_metadata_db_stats"]()
     assert resp.status_code == 200
     assert json.loads(resp.body) == {"max_book_id": None, "book_count": 0, "library_uuid": None}
+
+    # Missing table literally named "locked" has SQLITE_ERROR (code 1), NOT SQLITE_BUSY/LOCKED
+    locked_name_err = sqlite3.OperationalError("no such table: locked")
+    locked_name_err.sqlite_errorcode = 1  # SQLITE_ERROR
+    assert ns["_is_sqlite_busy_error"](locked_name_err) is False
+
+    # Extended SQLITE_BUSY_SNAPSHOT (517 = 5 | (2 << 8)) must classify as busy
+    ext_busy = sqlite3.OperationalError("database is locked")
+    ext_busy.sqlite_errorcode = 517
+    assert ns["_is_sqlite_busy_error"](ext_busy) is True
+
+    # Negative book_id returns structured JSON 404
+    r_neg = ns["admin_metadata_db_book"](-1)
+    assert r_neg.status_code == 404
+    assert json.loads(r_neg.body) == {"exists": False, "book_id": -1}
 
     # Missing table raises OperationalError that is NOT busy/locked -> must abort(500), not 503
     bad_dir = tmp_path / "bad"
