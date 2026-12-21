@@ -2206,6 +2206,235 @@ def download_metadata_db_snapshot():
         raise
 
 
+def _fingerprint_sqlite_row(row) -> dict:
+    """Serialize a sqlite3.Row to JSON-safe dict, fingerprinting BLOB columns deterministically."""
+    import hashlib
+    return {
+        k: (
+            {"blob_sha256": hashlib.sha256(bytes(v)).hexdigest(), "size": len(v)}
+            if isinstance(v, (bytes, bytearray, memoryview))
+            else v
+        )
+        for k, v in dict(row).items()
+    }
+
+
+def _is_sqlite_busy_error(exc) -> bool:
+    """Return True if a sqlite3.OperationalError is a transient lock/busy condition."""
+    err_code = getattr(exc, "sqlite_errorcode", None)
+    if err_code in (5, 6):  # SQLITE_BUSY, SQLITE_LOCKED
+        return True
+    msg = str(exc).lower()
+    return "locked" in msg or "busy" in msg
+
+
+def _query_metadata_db_stats(metadata_path: str) -> dict:
+    """Read (max_book_id, book_count, library_uuid) in one consistent read-only SQLite snapshot."""
+    import sqlite3
+    from contextlib import closing
+    from pathlib import Path
+
+    src_uri = Path(metadata_path).resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(src_uri, uri=True, timeout=5.0, isolation_level=None)) as con:
+        con.execute("PRAGMA query_only = ON;")
+        con.execute("PRAGMA busy_timeout = 5000;")
+        con.execute("BEGIN DEFERRED;")
+        try:
+            max_id, count = con.execute("SELECT MAX(id), COUNT(*) FROM books").fetchone()
+            library_uuid = None
+            has_lib_id = con.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='library_id'"
+            ).fetchone()
+            if has_lib_id:
+                row = con.execute("SELECT uuid FROM library_id LIMIT 1").fetchone()
+                library_uuid = row[0] if row else None
+            return {
+                "max_book_id": int(max_id) if max_id is not None else None,
+                "book_count": int(count or 0),
+                "library_uuid": library_uuid,
+            }
+        finally:
+            try:
+                con.execute("ROLLBACK;")
+            except sqlite3.Error:
+                pass
+
+
+def _query_metadata_db_book(metadata_path: str, book_id: int, exists_only: bool = False):
+    """Read a single book row, all book-linked relations, and registered formats in one read snapshot."""
+    import sqlite3
+    from contextlib import closing
+    from pathlib import Path
+
+    src_uri = Path(metadata_path).resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(src_uri, uri=True, timeout=5.0, isolation_level=None)) as con:
+        con.execute("PRAGMA query_only = ON;")
+        con.execute("PRAGMA busy_timeout = 5000;")
+        con.row_factory = sqlite3.Row
+        con.execute("BEGIN DEFERRED;")
+        try:
+            if exists_only:
+                found = con.execute("SELECT 1 FROM books WHERE id = ?", (int(book_id),)).fetchone()
+                return found is not None
+
+            row = con.execute("SELECT * FROM books WHERE id = ?", (int(book_id),)).fetchone()
+            if row is None:
+                return None
+
+            relations = {}
+            tables = [r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
+            for table in tables:
+                quoted = '"' + table.replace('"', '""') + '"'
+                columns = [r[1] for r in con.execute(f"PRAGMA table_info({quoted})").fetchall()]
+                if "book" in columns:
+                    rows = [
+                        _fingerprint_sqlite_row(r)
+                        for r in con.execute(f"SELECT * FROM {quoted} WHERE book = ?", (int(book_id),)).fetchall()
+                    ]
+                    relations[table] = sorted(rows, key=lambda item: json.dumps(item, sort_keys=True))
+
+            data_formats = [
+                {"format": r["format"], "name": r["name"]}
+                for r in con.execute(
+                    "SELECT format, name FROM data WHERE book = ? ORDER BY format", (int(book_id),)
+                ).fetchall()
+            ]
+            library_uuid = None
+            if "library_id" in tables:
+                lib_row = con.execute("SELECT uuid FROM library_id LIMIT 1").fetchone()
+                library_uuid = lib_row[0] if lib_row else None
+
+            return {
+                "exists": True,
+                "book_id": int(book_id),
+                "library_uuid": library_uuid,
+                "row": _fingerprint_sqlite_row(row),
+                "relations": relations,
+                "data_formats": data_formats,
+            }
+        finally:
+            try:
+                con.execute("ROLLBACK;")
+            except sqlite3.Error:
+                pass
+
+
+def _run_db_query_off_loop(fn, *args):
+    """Run a quick read-only SQLite query off the Gevent loop when Gevent is active."""
+    try:
+        import gevent
+        return gevent.get_hub().threadpool.apply(fn, args)
+    except Exception as gevent_err:
+        if "gevent" not in sys.modules or isinstance(gevent_err, ImportError):
+            return fn(*args)
+        raise
+
+
+@admi.route("/admin/db/stats", methods=["GET"])
+@user_login_required
+@admin_required
+def admin_metadata_db_stats():
+    """Return lightweight read-only book count and max ID without downloading metadata.db."""
+    import sqlite3
+
+    calibre_dir = config.config_calibre_dir
+    if not calibre_dir:
+        abort(404)
+    metadata_path = os.path.join(calibre_dir, "metadata.db")
+    if not os.path.isfile(metadata_path):
+        abort(404)
+    if request.method == "HEAD":
+        return Response(b"", status=200, mimetype="application/json", headers={"Cache-Control": "no-store"})
+    try:
+        stats = _run_db_query_off_loop(_query_metadata_db_stats, metadata_path)
+    except sqlite3.OperationalError as e:
+        if _is_sqlite_busy_error(e):
+            log.warning("metadata.db stats query busy/unavailable: %s", e)
+            return Response(
+                json.dumps({"error": "database busy"}),
+                status=503,
+                mimetype="application/json",
+                headers={"Retry-After": "1", "Cache-Control": "no-store"},
+            )
+        log.error("Failed to query metadata.db stats: %s", e)
+        abort(500)
+    except Exception as e:
+        log.error("Failed to query metadata.db stats: %s", e)
+        abort(500)
+    resp = jsonify(stats)
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@admi.route("/admin/db/book/<int:book_id>", methods=["GET"])
+@user_login_required
+@admin_required
+def admin_metadata_db_book(book_id):
+    """Return read-only metadata.db row, relations, and registered formats for one book."""
+    import sqlite3
+
+    if book_id <= 0:
+        if request.method == "HEAD":
+            return Response(b"", status=404, mimetype="application/json", headers={"Cache-Control": "no-store"})
+        resp = jsonify({"exists": False, "book_id": book_id})
+        resp.status_code = 404
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
+    calibre_dir = config.config_calibre_dir
+    if not calibre_dir:
+        abort(404)
+    metadata_path = os.path.join(calibre_dir, "metadata.db")
+    if not os.path.isfile(metadata_path):
+        abort(404)
+    if request.method == "HEAD":
+        try:
+            exists = _run_db_query_off_loop(_query_metadata_db_book, metadata_path, book_id, True)
+        except sqlite3.OperationalError as e:
+            if _is_sqlite_busy_error(e):
+                log.warning("metadata.db HEAD book check busy for book_id=%s: %s", book_id, e)
+                return Response(
+                    b"",
+                    status=503,
+                    mimetype="application/json",
+                    headers={"Retry-After": "1", "Cache-Control": "no-store"},
+                )
+            log.error("Failed HEAD check for book_id=%s: %s", book_id, e)
+            abort(500)
+        except Exception as e:
+            log.error("Failed HEAD check for book_id=%s: %s", book_id, e)
+            abort(500)
+        return Response(
+            b"",
+            status=200 if exists else 404,
+            mimetype="application/json",
+            headers={"Cache-Control": "no-store"},
+        )
+    try:
+        payload = _run_db_query_off_loop(_query_metadata_db_book, metadata_path, book_id)
+    except sqlite3.OperationalError as e:
+        if _is_sqlite_busy_error(e):
+            log.warning("metadata.db book query busy/unavailable for book_id=%s: %s", book_id, e)
+            return Response(
+                json.dumps({"error": "database busy"}),
+                status=503,
+                mimetype="application/json",
+                headers={"Retry-After": "1", "Cache-Control": "no-store"},
+            )
+        log.error("Failed to query metadata.db for book_id=%s: %s", book_id, e)
+        abort(500)
+    except Exception as e:
+        log.error("Failed to query metadata.db for book_id=%s: %s", book_id, e)
+        abort(500)
+    if payload is None:
+        resp = jsonify({"exists": False, "book_id": book_id})
+        resp.status_code = 404
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
+    resp = jsonify(payload)
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
 @admi.route("/get_update_status", methods=['GET'])
 @user_login_required
 @admin_required
