@@ -2542,7 +2542,7 @@ def _query_app_db_shelves(app_db_path: str, current_user_id: int, all_users: boo
                 {
                     "id": int(r["id"]),
                     "name": r["name"],
-                    "is_public": int(r["is_public"] or 0) == 1,
+                    "is_public": (not isinstance(r["is_public"], bool) and r["is_public"] == 1),
                     "user_id": int(r["user_id"]) if r["user_id"] is not None else None,
                     "owned_by_me": (r["user_id"] == current_user_id),
                     "book_count": int(r["book_count"] or 0),
@@ -2575,7 +2575,8 @@ def _query_app_db_shelf_books(app_db_path: str, shelf_id: int, current_user_id: 
             ).fetchone()
             if shelf_row is None:
                 return None
-            is_public = int(shelf_row["is_public"] or 0) == 1
+            raw_is_public = shelf_row["is_public"]
+            is_public = (not isinstance(raw_is_public, bool) and raw_is_public == 1)
             owner_id = shelf_row["user_id"]
             if not is_public and owner_id != current_user_id and not all_users:
                 return None
