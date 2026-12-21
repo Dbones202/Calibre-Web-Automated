@@ -10,6 +10,7 @@ import re
 import json
 import operator
 import time
+import threading
 import sys
 import string
 import requests
@@ -2057,16 +2058,54 @@ def download_debug():
     return debug_info.send_debug()
 
 
-def _create_metadata_db_snapshot(metadata_path: str, dest_path: str) -> None:
-    """Create a consistent, WAL-safe snapshot of metadata.db via SQLite's online backup API."""
+_SNAPSHOT_SEMAPHORE = threading.BoundedSemaphore(1)
+_SNAPSHOT_TIMEOUT_SECONDS = 25.0
+
+
+def _create_metadata_db_snapshot(
+    metadata_path: str,
+    dest_path: str,
+    timeout_seconds: float = _SNAPSHOT_TIMEOUT_SECONDS,
+    pages_per_step: int = 256,
+) -> None:
+    """Create a consistent, WAL-safe snapshot of metadata.db via stepped SQLite online backup."""
     import sqlite3
     from contextlib import closing
     from pathlib import Path
 
+    deadline = time.monotonic() + max(0.1, float(timeout_seconds))
+
+    def _check_deadline(_status, _remaining, _total):
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"metadata.db snapshot exceeded {timeout_seconds:.1f}s deadline")
+
     src_uri = Path(metadata_path).resolve().as_uri() + "?mode=ro"
-    with closing(sqlite3.connect(src_uri, uri=True, timeout=30)) as src, \
-         closing(sqlite3.connect(dest_path, timeout=30)) as dst:
-        src.backup(dst)
+    with closing(sqlite3.connect(src_uri, uri=True, timeout=5.0)) as src, \
+         closing(sqlite3.connect(dest_path, timeout=5.0)) as dst:
+        src.backup(dst, pages=pages_per_step, progress=_check_deadline)
+
+
+def _run_snapshot_in_worker(metadata_path: str, dest_path: str, timeout_seconds: float = _SNAPSHOT_TIMEOUT_SECONDS) -> None:
+    """Execute the blocking SQLite backup off the Gevent event loop when running under Gevent."""
+    try:
+        import gevent
+        hub = gevent.get_hub()
+        hub.threadpool.apply(_create_metadata_db_snapshot, (metadata_path, dest_path, timeout_seconds))
+        return
+    except Exception as gevent_err:
+        # If _create_metadata_db_snapshot itself raised (e.g. TimeoutError/sqlite3.Error), propagate it;
+        # only fall back when gevent itself is unavailable.
+        if "gevent" not in sys.modules:
+            pass
+        elif isinstance(gevent_err, ImportError):
+            pass
+        else:
+            raise
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="cwa-snapshot") as ex:
+        ex.submit(_create_metadata_db_snapshot, metadata_path, dest_path, timeout_seconds).result(
+            timeout=timeout_seconds + 5.0
+        )
 
 
 @admi.route("/admin/db/snapshot", methods=["GET"])
@@ -2081,17 +2120,57 @@ def download_metadata_db_snapshot():
     if not os.path.isfile(metadata_path):
         abort(404)
 
+    # Handle HEAD before creating a backup so unconsumed HEAD responses never leak temp files.
+    if request.method == "HEAD":
+        return Response(
+            b"",
+            status=200,
+            mimetype="application/x-sqlite3",
+            headers={
+                "Content-Disposition": 'attachment; filename="metadata.db"',
+                "Cache-Control": "no-store",
+            },
+        )
+
+    if not _SNAPSHOT_SEMAPHORE.acquire(blocking=False):
+        return Response(
+            "Database snapshot already in progress; retry shortly.",
+            status=503,
+            mimetype="text/plain",
+            headers={"Retry-After": "2", "Cache-Control": "no-store"},
+        )
+
     fd, tmp_path = tempfile.mkstemp(prefix="cwa_metadata_snapshot_", suffix=".db")
     os.close(fd)
-    try:
-        _create_metadata_db_snapshot(metadata_path, tmp_path)
-    except Exception as e:
+    cleaned = False
+
+    def _cleanup():
+        nonlocal cleaned
+        if cleaned:
+            return
+        cleaned = True
         try:
             os.remove(tmp_path)
         except OSError:
             pass
+
+    try:
+        _run_snapshot_in_worker(metadata_path, tmp_path)
+    except TimeoutError as e:
+        _cleanup()
+        log.warning("metadata.db snapshot timed out: %s", e)
+        return Response(
+            "Database snapshot timed out under contention; retry shortly.",
+            status=503,
+            mimetype="text/plain",
+            headers={"Retry-After": "2", "Cache-Control": "no-store"},
+        )
+    except Exception as e:
+        _cleanup()
         log.error("Failed to create metadata.db snapshot: %s", e)
         abort(500)
+    finally:
+        _SNAPSHOT_SEMAPHORE.release()
 
     def _stream_and_cleanup():
         try:
@@ -2102,21 +2181,24 @@ def download_metadata_db_snapshot():
                         break
                     yield chunk
         finally:
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
+            _cleanup()
 
-    file_size = os.path.getsize(tmp_path)
-    return Response(
-        _stream_and_cleanup(),
-        mimetype="application/x-sqlite3",
-        headers={
-            "Content-Disposition": 'attachment; filename="metadata.db"',
-            "Content-Length": str(file_size),
-            "Cache-Control": "no-store",
-        },
-    )
+    try:
+        file_size = os.path.getsize(tmp_path)
+        resp = Response(
+            _stream_and_cleanup(),
+            mimetype="application/x-sqlite3",
+            headers={
+                "Content-Disposition": 'attachment; filename="metadata.db"',
+                "Content-Length": str(file_size),
+                "Cache-Control": "no-store",
+            },
+        )
+        resp.call_on_close(_cleanup)
+        return resp
+    except Exception:
+        _cleanup()
+        raise
 
 
 @admi.route("/get_update_status", methods=['GET'])
