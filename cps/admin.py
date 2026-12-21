@@ -2057,6 +2057,68 @@ def download_debug():
     return debug_info.send_debug()
 
 
+def _create_metadata_db_snapshot(metadata_path: str, dest_path: str) -> None:
+    """Create a consistent, WAL-safe snapshot of metadata.db via SQLite's online backup API."""
+    import sqlite3
+    from contextlib import closing
+    from pathlib import Path
+
+    src_uri = Path(metadata_path).resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(src_uri, uri=True, timeout=30)) as src, \
+         closing(sqlite3.connect(dest_path, timeout=30)) as dst:
+        src.backup(dst)
+
+
+@admi.route("/admin/db/snapshot", methods=["GET"])
+@user_login_required
+@admin_required
+def download_metadata_db_snapshot():
+    """Stream a consistent, WAL-safe snapshot of Calibre's metadata.db."""
+    calibre_dir = config.config_calibre_dir
+    if not calibre_dir:
+        abort(404)
+    metadata_path = os.path.join(calibre_dir, "metadata.db")
+    if not os.path.isfile(metadata_path):
+        abort(404)
+
+    fd, tmp_path = tempfile.mkstemp(prefix="cwa_metadata_snapshot_", suffix=".db")
+    os.close(fd)
+    try:
+        _create_metadata_db_snapshot(metadata_path, tmp_path)
+    except Exception as e:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        log.error("Failed to create metadata.db snapshot: %s", e)
+        abort(500)
+
+    def _stream_and_cleanup():
+        try:
+            with open(tmp_path, "rb") as fh:
+                while True:
+                    chunk = fh.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    yield chunk
+        finally:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+    file_size = os.path.getsize(tmp_path)
+    return Response(
+        _stream_and_cleanup(),
+        mimetype="application/x-sqlite3",
+        headers={
+            "Content-Disposition": 'attachment; filename="metadata.db"',
+            "Content-Length": str(file_size),
+            "Cache-Control": "no-store",
+        },
+    )
+
+
 @admi.route("/get_update_status", methods=['GET'])
 @user_login_required
 @admin_required
