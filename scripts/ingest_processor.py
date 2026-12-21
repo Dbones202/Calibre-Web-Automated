@@ -388,6 +388,10 @@ def _refresh_worker_job_state() -> None:
                     _worker_calibre_db_cls.dispose()
                 except Exception as e:
                     print(f"[ingest-processor-worker] WARN: Failed disposing stale CalibreDB engine: {e}", flush=True)
+            # CalibreDB.dispose() leaves class-level session_factory set; clear it so
+            # init_calibre_db_from_app_db() actually creates a fresh engine for the new DB/path.
+            _worker_calibre_db_cls.session_factory = None
+            _worker_calibre_db_cls._init = False
             _worker_init_calibre_db(get_app_db_path())
             _worker_cps_db_state = current_state
 
@@ -586,6 +590,23 @@ def run_worker_server(socket_path: str, max_jobs: int = 200) -> int:
                     line = bytes(buf).split(b"\n", 1)[0]
                     exit_code, counted = _handle_worker_request(line)
 
+                recycling = counted and max_jobs > 0 and (jobs_processed + 1) >= max_jobs
+                if recycling:
+                    # Close and unlink the listening socket BEFORE replying so the next
+                    # client cannot connect to this exiting worker while it drains.
+                    try:
+                        server.close()
+                    except Exception:
+                        pass
+                    if bound_inode is not None:
+                        try:
+                            st = os.lstat(socket_path)
+                            if stat.S_ISSOCK(st.st_mode) and st.st_ino == bound_inode:
+                                os.unlink(socket_path)
+                        except OSError:
+                            pass
+                        bound_inode = None
+
                 resp = (json.dumps({"exit_code": exit_code}) + "\n").encode("utf-8")
                 try:
                     conn.sendall(resp)
@@ -594,7 +615,7 @@ def run_worker_server(socket_path: str, max_jobs: int = 200) -> int:
 
                 if counted:
                     jobs_processed += 1
-                    if max_jobs > 0 and jobs_processed >= max_jobs:
+                    if recycling:
                         print(f"[ingest-processor-worker] Reached max_jobs={max_jobs}; draining and recycling cleanly", flush=True)
                         _drain_local_worker_tasks(timeout_seconds=5.0)
                         break
