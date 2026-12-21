@@ -5,8 +5,11 @@
 # See CONTRIBUTORS for full list of authors.
 
 import atexit
+import gc
 import json
 import os
+import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -317,6 +320,168 @@ def initialize_runtime() -> bool:
     _load_backup_destinations()
     _runtime_initialized = True
     return True
+
+
+def initialize_worker_runtime() -> None:
+    """Pre-load heavy dependencies once for persistent --worker mode without holding ProcessLock while idle."""
+    _ensure_project_root_on_path()
+    _load_runtime_dependencies()
+    _load_optional_cps_modules()
+    _ensure_processed_books_dirs()
+    _load_backup_destinations()
+
+
+def _handle_worker_request(raw_line: bytes, lock_timeout: float = 10.0) -> tuple[int, bool]:
+    """Process one newline-delimited JSON job payload in persistent worker mode.
+
+    Returns (exit_code, counted_as_job). Acquires ProcessLock strictly per job and
+    always releases it in finally so external CLI runs and DB restores remain safe.
+    """
+    global process_lock, _runtime_initialized, _runtime_init_attempted
+
+    try:
+        payload = json.loads(raw_line.decode("utf-8"))
+    except Exception as e:
+        print(f"[ingest-processor-worker] Invalid JSON request: {e}", flush=True)
+        return 1, False
+
+    if not isinstance(payload, dict) or not isinstance(payload.get("filepath"), str) or not payload["filepath"]:
+        print("[ingest-processor-worker] Missing or invalid 'filepath' in request", flush=True)
+        return 1, False
+
+    filepath = payload["filepath"]
+    filename = os.path.basename(filepath)
+    if filename.endswith(".cwa.json") or filename.endswith(".cwa.failed.json"):
+        print(f"[ingest-processor] Skipping sidecar manifest file: {filename}", flush=True)
+        return 0, False
+    if _is_missing_ingest_target(filepath):
+        print(f"[ingest-processor] Skipping missing ingest target: {filepath}", flush=True)
+        return 0, False
+
+    job_lock = ProcessLock()
+    if not job_lock.acquire(timeout=lock_timeout):
+        return 2, False
+
+    prev_lock = process_lock
+    prev_init = _runtime_initialized
+    prev_attempted = _runtime_init_attempted
+    process_lock = job_lock
+    _runtime_initialized = True
+    _runtime_init_attempted = True
+    try:
+        rc = main(filepath)
+        return int(rc or 0), True
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else 1
+        return code, True
+    except Exception as e:
+        print(f"[ingest-processor-worker] Unhandled error processing {filepath}: {e}", flush=True)
+        return 1, True
+    finally:
+        try:
+            job_lock.release()
+        except Exception:
+            pass
+        process_lock = prev_lock
+        _runtime_initialized = prev_init
+        _runtime_init_attempted = prev_attempted
+        gc.collect()
+
+
+def run_worker_server(socket_path: str, max_jobs: int = 200) -> int:
+    """Run a persistent single-threaded Unix-socket worker eliminating per-book Python/CPS cold start."""
+    if not hasattr(socket, "AF_UNIX"):
+        print("[ingest-processor-worker] ERROR: AF_UNIX sockets are not supported on this platform", flush=True)
+        return 1
+
+    print(f"[ingest-processor-worker] Starting persistent worker (socket={socket_path}, max_jobs={max_jobs})", flush=True)
+    initialize_worker_runtime()
+
+    sock_dir = os.path.dirname(os.path.abspath(socket_path))
+    if sock_dir:
+        os.makedirs(sock_dir, exist_ok=True)
+    try:
+        if os.path.exists(socket_path):
+            os.unlink(socket_path)
+    except OSError as e:
+        print(f"[ingest-processor-worker] WARN: Could not remove stale socket {socket_path}: {e}", flush=True)
+
+    stop_requested = False
+
+    def _on_signal(_signum, _frame):
+        nonlocal stop_requested
+        stop_requested = True
+
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    jobs_processed = 0
+    try:
+        server.bind(socket_path)
+        try:
+            os.chmod(socket_path, 0o600)
+        except OSError:
+            pass
+        server.listen(16)
+        server.settimeout(1.0)
+        print(f"[ingest-processor-worker] Ready and listening on {socket_path}", flush=True)
+
+        while not stop_requested:
+            try:
+                conn, _ = server.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                if stop_requested:
+                    break
+                raise
+
+            with conn:
+                conn.settimeout(10.0)
+                buf = bytearray()
+                too_large = False
+                while len(buf) <= 65536:
+                    try:
+                        chunk = conn.recv(4096)
+                    except socket.timeout:
+                        break
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    if b"\n" in chunk:
+                        break
+                if len(buf) > 65536:
+                    too_large = True
+
+                if too_large or not buf:
+                    exit_code, counted = 1, False
+                else:
+                    line = bytes(buf).split(b"\n", 1)[0]
+                    exit_code, counted = _handle_worker_request(line)
+
+                resp = (json.dumps({"exit_code": exit_code}) + "\n").encode("utf-8")
+                try:
+                    conn.sendall(resp)
+                except OSError:
+                    pass
+
+                if counted:
+                    jobs_processed += 1
+                    if max_jobs > 0 and jobs_processed >= max_jobs:
+                        print(f"[ingest-processor-worker] Reached max_jobs={max_jobs}; recycling cleanly", flush=True)
+                        break
+    finally:
+        try:
+            server.close()
+        except Exception:
+            pass
+        try:
+            if os.path.exists(socket_path):
+                os.unlink(socket_path)
+        except OSError:
+            pass
+    return 0
 
 
 def _is_missing_ingest_target(filepath: str) -> bool:
@@ -1462,6 +1627,22 @@ def main(filepath=None):
     if filepath == "--post-batch-follow-up":
         return run_post_batch_follow_up()
 
+    if filepath == "--worker":
+        socket_path = os.environ.get("CWA_INGEST_WORKER_SOCKET", "/tmp/cwa_ingest_worker.sock")
+        max_jobs = int(os.environ.get("CWA_INGEST_WORKER_MAX_JOBS", "200") or "200")
+        args = sys.argv[2:]
+        i = 0
+        while i < len(args):
+            if args[i] == "--socket" and i + 1 < len(args):
+                socket_path = args[i + 1]
+                i += 2
+            elif args[i] == "--max-jobs" and i + 1 < len(args):
+                max_jobs = int(args[i + 1])
+                i += 2
+            else:
+                i += 1
+        return run_worker_server(socket_path, max_jobs=max_jobs)
+
     nbp = None
     skip_delete = False
     try:
@@ -1651,6 +1832,12 @@ def main(filepath=None):
                 shutil.rmtree(nbp.tmp_conversion_dir, ignore_errors=True)
             except Exception as e:
                 print(f"[ingest-processor] Error cleaning up temp conversion directory: {e}", flush=True)
+
+            try:
+                if getattr(nbp, "db", None) is not None and hasattr(nbp.db, "close"):
+                    nbp.db.close()
+            except Exception:
+                pass
 
             try:
                 del nbp # New in Version 2.0.0, should drastically reduce memory usage with large ingests
