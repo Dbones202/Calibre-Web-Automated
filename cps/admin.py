@@ -2220,12 +2220,20 @@ def _fingerprint_sqlite_row(row) -> dict:
 
 
 def _is_sqlite_busy_error(exc) -> bool:
-    """Return True if a sqlite3.OperationalError is a transient lock/busy condition."""
+    """Return True if a sqlite3.OperationalError is a transient SQLite BUSY/LOCKED condition."""
     err_code = getattr(exc, "sqlite_errorcode", None)
-    if err_code in (5, 6):  # SQLITE_BUSY, SQLITE_LOCKED
-        return True
+    if err_code is not None:
+        return (int(err_code) & 0xFF) in (5, 6)  # SQLITE_BUSY, SQLITE_LOCKED (and extended codes)
     msg = str(exc).lower()
-    return "locked" in msg or "busy" in msg
+    return any(
+        needle in msg
+        for needle in (
+            "database is locked",
+            "database is busy",
+            "database table is locked",
+            "database schema is locked",
+        )
+    )
 
 
 def _query_metadata_db_stats(metadata_path: str) -> dict:
@@ -2366,7 +2374,7 @@ def admin_metadata_db_stats():
     return resp
 
 
-@admi.route("/admin/db/book/<int:book_id>", methods=["GET"])
+@admi.route("/admin/db/book/<int(signed=True):book_id>", methods=["GET"])
 @user_login_required
 @admin_required
 def admin_metadata_db_book(book_id):
