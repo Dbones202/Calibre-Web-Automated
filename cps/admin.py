@@ -2460,8 +2460,11 @@ def _parse_tri_bool_param(name: str, raw: str):
     raise ValueError(f"invalid {name} parameter: expected true, false, or null")
 
 
-def _parse_bounded_int(name: str, raw, default: int, min_value: int, max_value=None) -> int:
-    """Parse an integer query parameter, validating lower bound and clamping upper bound."""
+_SQLITE_MAX_INT = (1 << 63) - 1
+
+
+def _parse_bounded_int(name: str, raw, default: int, min_value: int, max_value=None, reject_above=None) -> int:
+    """Parse an integer query parameter, validating bounds and optionally clamping upper bound."""
     if raw is None or str(raw).strip() == "":
         return default
     try:
@@ -2470,6 +2473,8 @@ def _parse_bounded_int(name: str, raw, default: int, min_value: int, max_value=N
         raise ValueError(f"invalid {name} parameter: expected integer")
     if value < min_value:
         raise ValueError(f"invalid {name} parameter: must be >= {min_value}")
+    if reject_above is not None and value > reject_above:
+        raise ValueError(f"invalid {name} parameter: must be <= {reject_above}")
     if max_value is not None and value > max_value:
         return max_value
     return value
@@ -2537,7 +2542,7 @@ def _query_app_db_shelves(app_db_path: str, current_user_id: int, all_users: boo
                 {
                     "id": int(r["id"]),
                     "name": r["name"],
-                    "is_public": bool(r["is_public"]),
+                    "is_public": int(r["is_public"] or 0) == 1,
                     "user_id": int(r["user_id"]) if r["user_id"] is not None else None,
                     "owned_by_me": (r["user_id"] == current_user_id),
                     "book_count": int(r["book_count"] or 0),
@@ -2570,7 +2575,7 @@ def _query_app_db_shelf_books(app_db_path: str, shelf_id: int, current_user_id: 
             ).fetchone()
             if shelf_row is None:
                 return None
-            is_public = bool(shelf_row["is_public"])
+            is_public = int(shelf_row["is_public"] or 0) == 1
             owner_id = shelf_row["user_id"]
             if not is_public and owner_id != current_user_id and not all_users:
                 return None
@@ -2758,6 +2763,43 @@ def _hydrate_compact_books(con, book_ids: list, tables: set = None, cc_map: dict
             "identifiers": identifiers_by_book.get(bid_int, []),
         })
     return summaries
+
+
+def _query_metadata_db_shelf_books(metadata_path: str, ordered_book_ids: list, offset: int, limit: int) -> tuple:
+    """Filter ordered shelf book IDs against live metadata.db books and hydrate one page in one snapshot."""
+    import sqlite3
+    from contextlib import closing
+    from pathlib import Path
+
+    src_uri = Path(metadata_path).resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(src_uri, uri=True, timeout=5.0, isolation_level=None)) as con:
+        con.execute("PRAGMA query_only = ON;")
+        con.execute("PRAGMA busy_timeout = 5000;")
+        con.row_factory = sqlite3.Row
+        con.execute("BEGIN DEFERRED;")
+        try:
+            if not ordered_book_ids:
+                con.execute("SELECT 1 FROM books LIMIT 1").fetchone()
+                return 0, []
+            unique_ids = list(dict.fromkeys(int(bid) for bid in ordered_book_ids))
+            existing_ids = set()
+            for i in range(0, len(unique_ids), 900):
+                chunk = unique_ids[i:i + 900]
+                placeholders = ",".join("?" for _ in chunk)
+                for r in con.execute(
+                    f"SELECT id FROM books WHERE id IN ({placeholders})", chunk
+                ).fetchall():
+                    existing_ids.add(int(r[0]))
+            live_book_ids = [int(bid) for bid in ordered_book_ids if int(bid) in existing_ids]
+            total = len(live_book_ids)
+            page_ids = live_book_ids[offset:offset + limit]
+            books = _hydrate_compact_books(con, page_ids)
+            return total, books
+        finally:
+            try:
+                con.execute("ROLLBACK;")
+            except sqlite3.Error:
+                pass
 
 
 def _query_metadata_db_hydrate_books(metadata_path: str, book_ids: list) -> list:
@@ -2965,8 +3007,6 @@ def admin_metadata_db_shelves():
     app_db_path = ub.app_DB_path
     if not app_db_path or not os.path.isfile(app_db_path):
         abort(404)
-    if request.method == "HEAD":
-        return Response(b"", status=200, mimetype="application/json", headers={"Cache-Control": "no-store"})
     all_users = _parse_truthy_param(request.args.get("all_users"))
     try:
         shelves = _run_db_query_off_loop(
@@ -2975,6 +3015,11 @@ def admin_metadata_db_shelves():
     except sqlite3.OperationalError as e:
         if _is_sqlite_busy_error(e):
             log.warning("app.db shelves query busy/unavailable: %s", e)
+            if request.method == "HEAD":
+                return Response(
+                    b"", status=503, mimetype="application/json",
+                    headers={"Retry-After": "1", "Cache-Control": "no-store"},
+                )
             return Response(
                 json.dumps({"error": "database busy"}),
                 status=503,
@@ -2986,6 +3031,8 @@ def admin_metadata_db_shelves():
     except Exception as e:
         log.error("Failed to query app.db shelves: %s", e)
         abort(500)
+    if request.method == "HEAD":
+        return Response(b"", status=200, mimetype="application/json", headers={"Cache-Control": "no-store"})
     return _json_response({"shelves": shelves})
 
 
@@ -2996,15 +3043,19 @@ def admin_metadata_db_shelf_books(shelf_id):
     """Return paginated compact book summaries for a visible shelf."""
     import sqlite3
 
-    if shelf_id <= 0:
+    if shelf_id <= 0 or shelf_id > _SQLITE_MAX_INT:
         if request.method == "HEAD":
             return Response(b"", status=404, mimetype="application/json", headers={"Cache-Control": "no-store"})
         return _json_response({"exists": False, "shelf_id": shelf_id}, status=404)
 
     try:
         limit = _parse_bounded_int("limit", request.args.get("limit"), default=200, min_value=1, max_value=1000)
-        offset = _parse_bounded_int("offset", request.args.get("offset"), default=0, min_value=0)
+        offset = _parse_bounded_int(
+            "offset", request.args.get("offset"), default=0, min_value=0, reject_above=_SQLITE_MAX_INT
+        )
     except ValueError as e:
+        if request.method == "HEAD":
+            return Response(b"", status=400, mimetype="application/json", headers={"Cache-Control": "no-store"})
         return _json_response({"error": str(e)}, status=400)
 
     app_db_path = ub.app_DB_path
@@ -3047,16 +3098,19 @@ def admin_metadata_db_shelf_books(shelf_id):
             return Response(b"", status=404, mimetype="application/json", headers={"Cache-Control": "no-store"})
         return _json_response({"exists": False, "shelf_id": shelf_id}, status=404)
 
-    if request.method == "HEAD":
-        return Response(b"", status=200, mimetype="application/json", headers={"Cache-Control": "no-store"})
-
     shelf_info, all_book_ids = result
-    page_ids = all_book_ids[offset:offset + limit]
     try:
-        books = _run_db_query_off_loop(_query_metadata_db_hydrate_books, metadata_path, page_ids)
+        total, books = _run_db_query_off_loop(
+            _query_metadata_db_shelf_books, metadata_path, all_book_ids, offset, limit
+        )
     except sqlite3.OperationalError as e:
         if _is_sqlite_busy_error(e):
             log.warning("metadata.db shelf hydration busy for shelf_id=%s: %s", shelf_id, e)
+            if request.method == "HEAD":
+                return Response(
+                    b"", status=503, mimetype="application/json",
+                    headers={"Retry-After": "1", "Cache-Control": "no-store"},
+                )
             return Response(
                 json.dumps({"error": "database busy"}),
                 status=503,
@@ -3069,10 +3123,13 @@ def admin_metadata_db_shelf_books(shelf_id):
         log.error("Failed to hydrate shelf_id=%s books from metadata.db: %s", shelf_id, e)
         abort(500)
 
+    if request.method == "HEAD":
+        return Response(b"", status=200, mimetype="application/json", headers={"Cache-Control": "no-store"})
+
     return _json_response({
         "exists": True,
         "shelf": shelf_info,
-        "total": len(all_book_ids),
+        "total": total,
         "limit": limit,
         "offset": offset,
         "books": books,
@@ -3088,7 +3145,9 @@ def admin_metadata_db_query():
 
     try:
         limit = _parse_bounded_int("limit", request.args.get("limit"), default=100, min_value=1, max_value=1000)
-        offset = _parse_bounded_int("offset", request.args.get("offset"), default=0, min_value=0)
+        offset = _parse_bounded_int(
+            "offset", request.args.get("offset"), default=0, min_value=0, reject_above=_SQLITE_MAX_INT
+        )
         order = (request.args.get("order") or "timestamp_desc").strip().lower()
         if order not in ("timestamp_desc", "id_desc", "id_asc", "title_asc"):
             raise ValueError("invalid order parameter: expected timestamp_desc, id_desc, id_asc, or title_asc")
@@ -3106,12 +3165,14 @@ def admin_metadata_db_query():
         raw_cleaned = request.args.get("cleaned")
         cleaned_filter = _parse_tri_bool_param("cleaned", raw_cleaned) if raw_cleaned is not None and str(raw_cleaned).strip() != "" else None
     except ValueError as e:
+        if request.method == "HEAD":
+            return Response(b"", status=400, mimetype="application/json", headers={"Cache-Control": "no-store"})
         return _json_response({"error": str(e)}, status=400)
 
     shelf_book_ids = None
     all_users = _parse_truthy_param(request.args.get("all_users"))
     if shelf_id is not None:
-        if shelf_id <= 0:
+        if shelf_id <= 0 or shelf_id > _SQLITE_MAX_INT:
             if request.method == "HEAD":
                 return Response(b"", status=404, mimetype="application/json", headers={"Cache-Control": "no-store"})
             return _json_response({"exists": False, "shelf_id": shelf_id}, status=404)
@@ -3154,9 +3215,6 @@ def admin_metadata_db_query():
     if not os.path.isfile(metadata_path):
         abort(404)
 
-    if request.method == "HEAD":
-        return Response(b"", status=200, mimetype="application/json", headers={"Cache-Control": "no-store"})
-
     shelf_col_raw = request.args.get("shelf")
     shelf_col = str(shelf_col_raw).strip() if shelf_col_raw is not None and str(shelf_col_raw).strip() != "" else None
     search_raw = request.args.get("search")
@@ -3182,6 +3240,11 @@ def admin_metadata_db_query():
     except sqlite3.OperationalError as e:
         if _is_sqlite_busy_error(e):
             log.warning("metadata.db filter query busy/unavailable: %s", e)
+            if request.method == "HEAD":
+                return Response(
+                    b"", status=503, mimetype="application/json",
+                    headers={"Retry-After": "1", "Cache-Control": "no-store"},
+                )
             return Response(
                 json.dumps({"error": "database busy"}),
                 status=503,
@@ -3193,6 +3256,8 @@ def admin_metadata_db_query():
     except Exception as e:
         log.error("Failed to query metadata.db filter: %s", e)
         abort(500)
+    if request.method == "HEAD":
+        return Response(b"", status=200, mimetype="application/json", headers={"Cache-Control": "no-store"})
     return _json_response(payload)
 
 
