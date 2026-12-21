@@ -10,6 +10,7 @@ import json
 import os
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -219,9 +220,15 @@ def _load_runtime_dependencies() -> None:
     requests = _requests
 
 
-def _load_optional_cps_modules() -> None:
+_worker_cps_db_state: tuple | None = None
+_worker_init_calibre_db = None
+_worker_calibre_db_cls = None
+
+
+def _load_optional_cps_modules(init_db: bool = True) -> None:
     global _GDRIVE_AVAILABLE, _CPS_AVAILABLE
     global _gdriveutils, _cps_config, fetch_and_apply_metadata, TaskAutoSend, WorkerThread, _ub
+    global _worker_init_calibre_db, _worker_calibre_db_cls
 
     if _GDRIVE_AVAILABLE and _CPS_AVAILABLE:
         return
@@ -236,7 +243,8 @@ def _load_optional_cps_modules() -> None:
             _cps_config = loaded_cps_config
             _GDRIVE_AVAILABLE = True
             print("[ingest-processor] GDrive functionality available", flush=True)
-            _load_cps_settings_from_app_db()
+            if init_db:
+                _load_cps_settings_from_app_db()
         except (ImportError, TypeError, AttributeError) as e:
             print(f"[ingest-processor] GDrive functionality not available: {e}", flush=True)
             _gdriveutils = None
@@ -248,9 +256,12 @@ def _load_optional_cps_modules() -> None:
             from cps.metadata_helper import fetch_and_apply_metadata as loaded_fetch_and_apply_metadata
             from cps.tasks.auto_send import TaskAutoSend as LoadedTaskAutoSend
             from cps.services.worker import WorkerThread as LoadedWorkerThread
-            from cps import ub as loaded_ub
+            from cps import ub as loaded_ub, db as loaded_cps_db
             from cps.calibre_init import init_calibre_db_from_app_db
-            init_calibre_db_from_app_db(get_app_db_path())
+            _worker_init_calibre_db = init_calibre_db_from_app_db
+            _worker_calibre_db_cls = loaded_cps_db.CalibreDB
+            if init_db:
+                init_calibre_db_from_app_db(get_app_db_path())
             fetch_and_apply_metadata = loaded_fetch_and_apply_metadata
             TaskAutoSend = LoadedTaskAutoSend
             WorkerThread = LoadedWorkerThread
@@ -323,12 +334,87 @@ def initialize_runtime() -> bool:
 
 
 def initialize_worker_runtime() -> None:
-    """Pre-load heavy dependencies once for persistent --worker mode without holding ProcessLock while idle."""
+    """Pre-load heavy Python/CPS modules once for persistent --worker mode.
+
+    Defers SQLite/CalibreDB engine setup until a job actually holds ProcessLock so
+    startup never touches database files while another process (e.g. DB restore) runs.
+    """
     _ensure_project_root_on_path()
     _load_runtime_dependencies()
-    _load_optional_cps_modules()
+    _load_optional_cps_modules(init_db=False)
     _ensure_processed_books_dirs()
     _load_backup_destinations()
+
+
+def _stat_metadata_db_identity(calibre_dir: str | None) -> tuple | None:
+    if not calibre_dir:
+        return None
+    db_path = os.path.abspath(os.path.join(calibre_dir, "metadata.db"))
+    try:
+        st = os.stat(db_path)
+        return (db_path, st.st_dev, st.st_ino)
+    except OSError:
+        return None
+
+
+def _refresh_worker_job_state() -> None:
+    """Refresh settings, backup directories, and CPS CalibreDB engine under the per-job lock."""
+    global _worker_cps_db_state
+
+    _ensure_processed_books_dirs()
+    _load_backup_destinations()
+
+    if _GDRIVE_AVAILABLE or _CPS_AVAILABLE:
+        _load_cps_settings_from_app_db()
+
+    if _CPS_AVAILABLE and _worker_init_calibre_db is not None and _worker_calibre_db_cls is not None:
+        calibre_dir = getattr(_cps_config, "config_calibre_dir", None) if _cps_config else None
+        if not calibre_dir:
+            try:
+                with sqlite3.connect(get_app_db_path(), timeout=30) as con:
+                    row = con.execute("SELECT config_calibre_dir FROM settings LIMIT 1").fetchone()
+                    if row and row[0]:
+                        calibre_dir = row[0]
+            except Exception:
+                calibre_dir = None
+        current_state = (calibre_dir, _stat_metadata_db_identity(calibre_dir))
+        needs_rebuild = (
+            _worker_calibre_db_cls.session_factory is None
+            or _worker_cps_db_state != current_state
+        )
+        if needs_rebuild:
+            if _worker_calibre_db_cls.session_factory is not None or _worker_calibre_db_cls.engine is not None:
+                try:
+                    _worker_calibre_db_cls.dispose()
+                except Exception as e:
+                    print(f"[ingest-processor-worker] WARN: Failed disposing stale CalibreDB engine: {e}", flush=True)
+            _worker_init_calibre_db(get_app_db_path())
+            _worker_cps_db_state = current_state
+
+
+def _cleanup_worker_cps_sessions() -> None:
+    """Ensure any CPS scoped session opened during a job is removed before lock release."""
+    if _worker_calibre_db_cls is not None and getattr(_worker_calibre_db_cls, "session_factory", None) is not None:
+        try:
+            _worker_calibre_db_cls.session_factory.remove()
+        except Exception:
+            pass
+
+
+def _drain_local_worker_tasks(timeout_seconds: float = 5.0) -> None:
+    """Wait briefly for any queued local CPS WorkerThread tasks (e.g. auto-send) before recycling."""
+    if not _CPS_AVAILABLE or WorkerThread is None:
+        return
+    try:
+        wt = WorkerThread.get_instance()
+        q = getattr(wt, "queue", None)
+        if q is None:
+            return
+        deadline = time.monotonic() + timeout_seconds
+        while getattr(q, "unfinished_tasks", 0) > 0 and time.monotonic() < deadline:
+            time.sleep(0.1)
+    except Exception:
+        pass
 
 
 def _handle_worker_request(raw_line: bytes, lock_timeout: float = 10.0) -> tuple[int, bool]:
@@ -369,6 +455,7 @@ def _handle_worker_request(raw_line: bytes, lock_timeout: float = 10.0) -> tuple
     _runtime_initialized = True
     _runtime_init_attempted = True
     try:
+        _refresh_worker_job_state()
         rc = main(filepath)
         return int(rc or 0), True
     except SystemExit as exc:
@@ -378,6 +465,7 @@ def _handle_worker_request(raw_line: bytes, lock_timeout: float = 10.0) -> tuple
         print(f"[ingest-processor-worker] Unhandled error processing {filepath}: {e}", flush=True)
         return 1, True
     finally:
+        _cleanup_worker_cps_sessions()
         try:
             job_lock.release()
         except Exception:
@@ -388,23 +476,56 @@ def _handle_worker_request(raw_line: bytes, lock_timeout: float = 10.0) -> tuple
         gc.collect()
 
 
+def _prepare_unix_socket_path(socket_path: str) -> None:
+    """Validate socket_path safely: never unlink regular files or a live listener's socket."""
+    sock_dir = os.path.dirname(os.path.abspath(socket_path))
+    if sock_dir:
+        os.makedirs(sock_dir, mode=0o700, exist_ok=True)
+    try:
+        st = os.lstat(socket_path)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISSOCK(st.st_mode):
+        raise RuntimeError(f"Refusing to remove non-socket path: {socket_path}")
+    # Probe whether an active listener already owns this socket
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    probe.settimeout(0.5)
+    try:
+        probe.connect(socket_path)
+    except OSError:
+        # Stale socket with no active listener -> safe to unlink
+        os.unlink(socket_path)
+    else:
+        raise RuntimeError(f"Another live ingest worker is already listening on {socket_path}")
+    finally:
+        try:
+            probe.close()
+        except Exception:
+            pass
+
+
 def run_worker_server(socket_path: str, max_jobs: int = 200) -> int:
     """Run a persistent single-threaded Unix-socket worker eliminating per-book Python/CPS cold start."""
     if not hasattr(socket, "AF_UNIX"):
         print("[ingest-processor-worker] ERROR: AF_UNIX sockets are not supported on this platform", flush=True)
         return 1
 
+    # Put the worker and all child processes (calibredb, ebook-convert) in their own
+    # process group so safety-timeout cleanup can signal and reap the entire tree.
+    if hasattr(os, "setsid"):
+        try:
+            os.setsid()
+        except OSError:
+            pass
+
     print(f"[ingest-processor-worker] Starting persistent worker (socket={socket_path}, max_jobs={max_jobs})", flush=True)
     initialize_worker_runtime()
 
-    sock_dir = os.path.dirname(os.path.abspath(socket_path))
-    if sock_dir:
-        os.makedirs(sock_dir, exist_ok=True)
     try:
-        if os.path.exists(socket_path):
-            os.unlink(socket_path)
-    except OSError as e:
-        print(f"[ingest-processor-worker] WARN: Could not remove stale socket {socket_path}: {e}", flush=True)
+        _prepare_unix_socket_path(socket_path)
+    except Exception as e:
+        print(f"[ingest-processor-worker] ERROR: {e}", flush=True)
+        return 1
 
     stop_requested = False
 
@@ -416,13 +537,12 @@ def run_worker_server(socket_path: str, max_jobs: int = 200) -> int:
     signal.signal(signal.SIGINT, _on_signal)
 
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    bound_inode = None
     jobs_processed = 0
     try:
         server.bind(socket_path)
-        try:
-            os.chmod(socket_path, 0o600)
-        except OSError:
-            pass
+        os.chmod(socket_path, 0o600)
+        bound_inode = os.lstat(socket_path).st_ino
         server.listen(16)
         server.settimeout(1.0)
         print(f"[ingest-processor-worker] Ready and listening on {socket_path}", flush=True)
@@ -438,10 +558,15 @@ def run_worker_server(socket_path: str, max_jobs: int = 200) -> int:
                 raise
 
             with conn:
-                conn.settimeout(10.0)
+                deadline = time.monotonic() + 10.0
                 buf = bytearray()
                 too_large = False
+                has_newline = False
                 while len(buf) <= 65536:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    conn.settimeout(remaining)
                     try:
                         chunk = conn.recv(4096)
                     except socket.timeout:
@@ -450,11 +575,12 @@ def run_worker_server(socket_path: str, max_jobs: int = 200) -> int:
                         break
                     buf.extend(chunk)
                     if b"\n" in chunk:
+                        has_newline = True
                         break
                 if len(buf) > 65536:
                     too_large = True
 
-                if too_large or not buf:
+                if too_large or not has_newline or not buf:
                     exit_code, counted = 1, False
                 else:
                     line = bytes(buf).split(b"\n", 1)[0]
@@ -469,18 +595,21 @@ def run_worker_server(socket_path: str, max_jobs: int = 200) -> int:
                 if counted:
                     jobs_processed += 1
                     if max_jobs > 0 and jobs_processed >= max_jobs:
-                        print(f"[ingest-processor-worker] Reached max_jobs={max_jobs}; recycling cleanly", flush=True)
+                        print(f"[ingest-processor-worker] Reached max_jobs={max_jobs}; draining and recycling cleanly", flush=True)
+                        _drain_local_worker_tasks(timeout_seconds=5.0)
                         break
     finally:
         try:
             server.close()
         except Exception:
             pass
-        try:
-            if os.path.exists(socket_path):
-                os.unlink(socket_path)
-        except OSError:
-            pass
+        if bound_inode is not None:
+            try:
+                st = os.lstat(socket_path)
+                if stat.S_ISSOCK(st.st_mode) and st.st_ino == bound_inode:
+                    os.unlink(socket_path)
+            except OSError:
+                pass
     return 0
 
 

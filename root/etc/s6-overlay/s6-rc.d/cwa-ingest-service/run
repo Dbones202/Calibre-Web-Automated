@@ -277,8 +277,9 @@ is_recent_duplicate_event() {
         [ "$previous_stat" = "$current_stat" ]
 }
 
-INGEST_WORKER_SOCKET="${CWA_INGEST_WORKER_SOCKET:-/tmp/cwa_ingest_worker.sock}"
-INGEST_WORKER_PID_FILE="${CWA_INGEST_WORKER_PID_FILE:-/tmp/cwa_ingest_worker.pid}"
+INGEST_WORKER_RUN_DIR="${CWA_INGEST_WORKER_RUN_DIR:-/tmp/cwa_ingest_worker}"
+INGEST_WORKER_SOCKET="${CWA_INGEST_WORKER_SOCKET:-${INGEST_WORKER_RUN_DIR}/worker.sock}"
+INGEST_WORKER_PID_FILE="${CWA_INGEST_WORKER_PID_FILE:-${INGEST_WORKER_RUN_DIR}/worker.pid}"
 INGEST_WORKER_MAX_JOBS="${CWA_INGEST_WORKER_MAX_JOBS:-200}"
 INGEST_PERSISTENT_WORKER="${CWA_INGEST_PERSISTENT_WORKER:-true}"
 
@@ -287,32 +288,76 @@ is_persistent_worker_enabled() {
         [ "$val" = "true" ] || [ "$val" = "1" ] || [ "$val" = "yes" ] || [ "$val" = "on" ]
 }
 
+is_verified_ingest_worker_pid() {
+        local wpid="$1"
+        [[ "$wpid" =~ ^[0-9]+$ ]] || return 1
+        kill -0 "$wpid" 2>/dev/null || return 1
+        local cmdline=""
+        if [ -r "/proc/$wpid/cmdline" ]; then
+                cmdline=$(tr '\0' ' ' < "/proc/$wpid/cmdline" 2>/dev/null || true)
+        else
+                cmdline=$(ps -p "$wpid" -o args= 2>/dev/null || true)
+        fi
+        [[ "$cmdline" == *"ingest_processor.py"* ]] && [[ "$cmdline" == *"--worker"* ]]
+}
+
+pgid_has_live_processes() {
+        local pgid="$1"
+        [[ "$pgid" =~ ^[0-9]+$ ]] || return 1
+        kill -0 -- "-$pgid" 2>/dev/null
+}
+
 stop_ingest_worker() {
         local wpid=""
         if [ -f "$INGEST_WORKER_PID_FILE" ]; then
                 wpid=$(cat "$INGEST_WORKER_PID_FILE" 2>/dev/null || true)
                 rm -f "$INGEST_WORKER_PID_FILE" 2>/dev/null || true
         fi
-        if [ -n "$wpid" ] && kill -0 "$wpid" 2>/dev/null; then
-                kill "$wpid" 2>/dev/null || true
-                local tries=0
-                while kill -0 "$wpid" 2>/dev/null && [ $tries -lt 20 ]; do
-                        sleep 0.1
-                        tries=$((tries + 1))
-                done
-                if kill -0 "$wpid" 2>/dev/null; then
-                        kill -9 "$wpid" 2>/dev/null || true
+        if [ -n "$wpid" ] && is_verified_ingest_worker_pid "$wpid"; then
+                local wpgid
+                wpgid=$(ps -p "$wpid" -o pgid= 2>/dev/null | tr -d ' ' || true)
+                if [ -n "$wpgid" ] && [ "$wpgid" = "$wpid" ]; then
+                        # Worker runs in its own session/process group (setsid): signal and reap
+                        # the entire tree so calibredb/ebook-convert children cannot outlive it.
+                        kill -TERM -- "-$wpgid" 2>/dev/null || true
+                        local tries=0
+                        while pgid_has_live_processes "$wpgid" && [ $tries -lt 30 ]; do
+                                sleep 0.1
+                                tries=$((tries + 1))
+                        done
+                        if pgid_has_live_processes "$wpgid"; then
+                                kill -KILL -- "-$wpgid" 2>/dev/null || true
+                                tries=0
+                                while pgid_has_live_processes "$wpgid" && [ $tries -lt 20 ]; do
+                                        sleep 0.1
+                                        tries=$((tries + 1))
+                                done
+                        fi
+                else
+                        kill -TERM "$wpid" 2>/dev/null || true
+                        local tries=0
+                        while is_verified_ingest_worker_pid "$wpid" && [ $tries -lt 20 ]; do
+                                sleep 0.1
+                                tries=$((tries + 1))
+                        done
+                        if is_verified_ingest_worker_pid "$wpid"; then
+                                kill -KILL "$wpid" 2>/dev/null || true
+                        fi
                 fi
+                wait "$wpid" 2>/dev/null || true
         fi
-        rm -f "$INGEST_WORKER_SOCKET" 2>/dev/null || true
+        if [ -S "$INGEST_WORKER_SOCKET" ]; then
+                rm -f "$INGEST_WORKER_SOCKET" 2>/dev/null || true
+        fi
 }
 
 ensure_ingest_worker_running() {
+        mkdir -m 700 -p "$INGEST_WORKER_RUN_DIR" 2>/dev/null || true
         local wpid=""
         if [ -f "$INGEST_WORKER_PID_FILE" ]; then
                 wpid=$(cat "$INGEST_WORKER_PID_FILE" 2>/dev/null || true)
         fi
-        if [ -n "$wpid" ] && kill -0 "$wpid" 2>/dev/null && [ -S "$INGEST_WORKER_SOCKET" ]; then
+        if [ -n "$wpid" ] && is_verified_ingest_worker_pid "$wpid" && [ -S "$INGEST_WORKER_SOCKET" ]; then
                 return 0
         fi
         stop_ingest_worker
@@ -345,10 +390,20 @@ import json, socket, sys
 
 sock_path, filepath, raw_timeout = sys.argv[1], sys.argv[2], float(sys.argv[3])
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.settimeout(raw_timeout)
+s.settimeout(min(5.0, raw_timeout))
+submitted = False
 try:
-    s.connect(sock_path)
-    s.sendall((json.dumps({"filepath": filepath}) + "\n").encode("utf-8"))
+    try:
+        s.connect(sock_path)
+    except OSError:
+        # Pre-submission failure: job was never delivered -> safe to fall back (125)
+        sys.exit(125)
+
+    s.settimeout(raw_timeout)
+    payload = (json.dumps({"filepath": filepath}) + "\n").encode("utf-8")
+    s.sendall(payload)
+    submitted = True
+
     buf = bytearray()
     while len(buf) < 65536:
         chunk = s.recv(4096)
@@ -357,14 +412,20 @@ try:
         buf.extend(chunk)
         if b"\n" in chunk:
             break
-    if not buf:
-        sys.exit(125)
-    data = json.loads(bytes(buf).decode("utf-8"))
-    sys.exit(int(data.get("exit_code", 1)))
+    if not buf or b"\n" not in buf:
+        # Post-submission EOF/incomplete reply: outcome unknown -> do NOT blindly replay (126)
+        sys.exit(126)
+    line = bytes(buf).split(b"\n", 1)[0]
+    try:
+        data = json.loads(line.decode("utf-8"))
+        rc = int(data["exit_code"])
+    except Exception:
+        sys.exit(126)
+    sys.exit(rc)
 except socket.timeout:
     sys.exit(124)
 except OSError:
-    sys.exit(125)
+    sys.exit(126 if submitted else 125)
 finally:
     try:
         s.close()
@@ -385,13 +446,18 @@ run_processor_with_timeout() {
                         dispatch_to_ingest_worker "$safety_timeout" "$filepath"
                         local worker_rc=$?
                         if [ $worker_rc -eq 124 ]; then
-                                # Safety timeout hit: kill wedged worker so next file gets a clean process
+                                # Safety timeout hit: stop and reap entire worker process group
+                                # BEFORE returning 124 so calibredb cannot outlive the lock/cleanup.
                                 stop_ingest_worker
                                 return 124
+                        elif [ $worker_rc -eq 126 ]; then
+                                echo "[cwa-ingest-service] WARN: Persistent worker lost connection after job submission; stopping worker without unsafe replay"
+                                stop_ingest_worker
+                                return 1
                         elif [ $worker_rc -ne 125 ]; then
                                 return $worker_rc
                         fi
-                        echo "[cwa-ingest-service] WARN: Persistent worker connection failed; falling back to one-shot processor"
+                        echo "[cwa-ingest-service] WARN: Persistent worker unavailable before job submission; falling back to one-shot processor"
                         stop_ingest_worker
                 else
                         echo "[cwa-ingest-service] WARN: Persistent worker failed to start; falling back to one-shot processor"
