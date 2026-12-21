@@ -21,6 +21,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Compute image metadata
         id: meta
@@ -28,7 +30,7 @@ jobs:
           LOWER_REPO=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
           SHORT_SHA="${GITHUB_SHA::8}"
           BUILD_DATE=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
-          BASE_VER=$(cat CWA_RELEASE 2>/dev/null | tr -d '[:space:]' | sed 's/^[vV]//' || true)
+          BASE_VER=$(git describe --tags --abbrev=0 --match "v*" 2>/dev/null | sed 's/^[vV]//' || true)
           BASE_VER="${BASE_VER:-4.0.8}"
           IMAGE="ghcr.io/${LOWER_REPO}"
           echo "image=${IMAGE}" >> "$GITHUB_OUTPUT"
