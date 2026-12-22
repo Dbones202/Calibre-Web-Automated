@@ -156,29 +156,46 @@ class Book:
 
 
     def get_new_metadata_path(self) -> str:
-        """Uses calibredb show_metadata --as-opf to write fresh metadata.opf into metadata_temp without copying book files."""
+        """Uses calibredb export to write a full metadata.opf (including UUID and cover reference) into metadata_temp without copying book files."""
         # Add retry logic with exponential backoff to handle database locks
         max_retries = 3
+        os.makedirs(metadata_temp_dir, exist_ok=True)
         for attempt in range(max_retries):
             try:
                 # Add small delay before first attempt to allow other operations to complete
                 if attempt > 0:
                     delay = 2 ** attempt  # Exponential backoff: 2s, 4s
-                    print(f"[cover-metadata-enforcer] Retrying calibredb show_metadata (attempt {attempt + 1}/{max_retries}) after {delay}s delay...", flush=True)
+                    print(f"[cover-metadata-enforcer] Retrying calibredb export (attempt {attempt + 1}/{max_retries}) after {delay}s delay...", flush=True)
                     time.sleep(delay)
                 else:
                     # Small initial delay to ensure database writes are flushed
                     time.sleep(0.5)
 
-                result = subprocess.run(
-                    ["calibredb", "show_metadata", "--as-opf", "--with-library", self.calibre_library, str(self.book_id)],
-                    env=self.calibre_env, check=False, capture_output=True, text=True, encoding="utf-8", timeout=60
-                )
+                with tempfile.TemporaryDirectory(prefix=f"export-{self.book_id}-", dir=metadata_temp_dir) as export_dir:
+                    result = subprocess.run(
+                        [
+                            "calibredb",
+                            "export",
+                            "--single-dir",
+                            "--dont-save-extra-files",
+                            "--dont-update-metadata",
+                            "--formats",
+                            "__cwa_no_format__",
+                            "--template",
+                            "cover",
+                            "--to-dir",
+                            export_dir,
+                            "--with-library",
+                            self.calibre_library,
+                            str(self.book_id),
+                        ],
+                        env=self.calibre_env, check=False, capture_output=True, text=True, encoding="utf-8", timeout=60
+                    )
 
-                if result.returncode == 0:
-                    opf_content = (result.stdout or "").strip()
-                    if self._is_valid_opf_xml(opf_content):
-                        os.makedirs(metadata_temp_dir, exist_ok=True)
+                    if result.returncode == 0:
+                        require_cover = bool(getattr(self, "cover_path", None)) and os.path.isfile(self.cover_path)
+                        opf_content = self._select_exported_opf(export_dir, require_cover=require_cover)
+
                         opf_path = os.path.join(metadata_temp_dir, f"metadata-{self.book_id}.opf")
                         tmp_fd, tmp_path = tempfile.mkstemp(prefix=f"metadata-{self.book_id}-", suffix=".opf.tmp", dir=metadata_temp_dir)
                         try:
@@ -195,12 +212,14 @@ class Book:
                             raise
                         return opf_path
                     else:
-                        raise FileNotFoundError("No valid OPF metadata returned by calibredb show_metadata")
-                else:
-                    if attempt < max_retries - 1 and "database is locked" in (result.stderr or "").lower():
-                        continue  # Retry on database lock
-                    else:
-                        raise subprocess.CalledProcessError(result.returncode, result.args, result.stdout, result.stderr)
+                        stderr_lower = (result.stderr or "").lower()
+                        if attempt < max_retries - 1 and (
+                            "database is locked" in stderr_lower
+                            or "database table is locked" in stderr_lower
+                        ):
+                            continue  # Retry on database lock
+                        else:
+                            raise subprocess.CalledProcessError(result.returncode, result.args, result.stdout, result.stderr)
             except subprocess.TimeoutExpired:
                 if attempt < max_retries - 1:
                     continue
@@ -210,20 +229,153 @@ class Book:
         # If all retries failed
         raise RuntimeError(f"Failed to export metadata for book {self.book_id} after {max_retries} attempts")
 
+    def _select_exported_opf(self, export_dir: str, *, require_cover: bool = False) -> str:
+        """Select and validate the single exported OPF file from export_dir."""
+        preferred = os.path.join(export_dir, "cover.opf")
+        if os.path.isfile(preferred):
+            try:
+                with open(preferred, "r", encoding="utf-8") as f:
+                    content = f.read().strip()
+            except (OSError, UnicodeDecodeError):
+                content = ""
+            if self._is_valid_opf_xml(content, require_cover=require_cover):
+                return content
+
+        opf_files = sorted(
+            entry.path
+            for entry in os.scandir(export_dir)
+            if entry.is_file()
+            and entry.name.lower().endswith(".opf")
+            and os.path.abspath(entry.path) != os.path.abspath(preferred)
+        )
+        valid_contents: list[str] = []
+        for path in opf_files:
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    content = f.read().strip()
+            except (OSError, UnicodeDecodeError):
+                continue
+            if self._is_valid_opf_xml(content, require_cover=require_cover):
+                valid_contents.append(content)
+
+        if len(valid_contents) == 1:
+            return valid_contents[0]
+        if len(valid_contents) > 1:
+            raise FileNotFoundError(
+                f"Ambiguous OPF export for book {self.book_id}: {len(valid_contents)} valid OPF files found"
+            )
+        if require_cover:
+            raise FileNotFoundError(
+                f"No valid OPF metadata with Calibre UUID and cover.jpg reference returned by calibredb export for book {self.book_id}"
+            )
+        raise FileNotFoundError(
+            f"No valid OPF metadata with Calibre UUID returned by calibredb export for book {self.book_id}"
+        )
+
     @staticmethod
-    def _is_valid_opf_xml(content: str) -> bool:
-        """Return True only if content parses cleanly as a complete OPF <package> with <metadata>."""
+    def _is_valid_opf_xml(content: str, *, require_cover: bool = False) -> bool:
+        """Return True only if content is a valid OPF <package> with <metadata>, a valid UUID, and (when required) a cover.jpg guide reference."""
         if not content:
             return False
+        import uuid as _uuid
         import xml.etree.ElementTree as ET
+
+        OPF_NS = "http://www.idpf.org/2007/opf"
+        DC_NS = "http://purl.org/dc/elements/1.1/"
+
+        def _split_tag(tag: str) -> tuple[str, str]:
+            if tag.startswith("{") and "}" in tag:
+                ns, local = tag[1:].split("}", 1)
+                return ns, local
+            return "", tag
+
+        def _is_valid_uuid(raw: str) -> bool:
+            try:
+                _uuid.UUID(raw)
+                return True
+            except (ValueError, AttributeError, TypeError):
+                return False
+
         try:
             root = ET.fromstring(content)
         except ET.ParseError:
             return False
-        root_local = root.tag.rsplit("}", 1)[-1].lower()
-        if root_local != "package":
+
+        root_ns, root_local = _split_tag(root.tag)
+        if root_local.lower() != "package" or root_ns not in ("", OPF_NS):
             return False
-        return any(child.tag.rsplit("}", 1)[-1].lower() == "metadata" for child in root)
+
+        metadata = next(
+            (
+                child
+                for child in root
+                if _split_tag(child.tag)[1].lower() == "metadata"
+                and _split_tag(child.tag)[0] in ("", OPF_NS)
+            ),
+            None,
+        )
+        if metadata is None:
+            return False
+
+        unique_id_ref = (root.attrib.get("unique-identifier") or "").strip()
+        has_valid_uuid = False
+        for elem in metadata.iter():
+            ns, local = _split_tag(elem.tag)
+            if local.lower() != "identifier" or ns != DC_NS:
+                continue
+            raw_text = (elem.text or "").strip()
+            if not raw_text:
+                continue
+
+            # OPF 2.0 Calibre form: <dc:identifier opf:scheme="uuid">...</dc:identifier>
+            has_uuid_scheme = False
+            for attr_name, attr_val in elem.attrib.items():
+                attr_ns, attr_local = _split_tag(attr_name)
+                if (
+                    attr_local.lower() == "scheme"
+                    and attr_ns in ("", OPF_NS)
+                    and (attr_val or "").strip().lower() == "uuid"
+                ):
+                    has_uuid_scheme = True
+                    break
+
+            if has_uuid_scheme:
+                candidate = raw_text[9:] if raw_text.lower().startswith("urn:uuid:") else raw_text
+                if _is_valid_uuid(candidate):
+                    has_valid_uuid = True
+                    break
+
+            # OPF 3.0 unique-identifier form: <dc:identifier id="uid">urn:uuid:...</dc:identifier>
+            elem_id = (elem.attrib.get("id") or "").strip()
+            if unique_id_ref and elem_id == unique_id_ref and raw_text.lower().startswith("urn:uuid:"):
+                if _is_valid_uuid(raw_text[9:]):
+                    has_valid_uuid = True
+                    break
+
+        if not has_valid_uuid:
+            return False
+
+        if require_cover:
+            has_cover_ref = False
+            for child in root:
+                c_ns, c_local = _split_tag(child.tag)
+                if c_local.lower() != "guide" or c_ns not in ("", OPF_NS):
+                    continue
+                for ref in child:
+                    r_ns, r_local = _split_tag(ref.tag)
+                    if r_local.lower() != "reference" or r_ns not in ("", OPF_NS):
+                        continue
+                    ref_type = (ref.attrib.get("type") or "").strip().lower()
+                    ref_href = (ref.attrib.get("href") or "").strip()
+                    if ref_type == "cover" and ref_href == "cover.jpg":
+                        has_cover_ref = True
+                        break
+                if has_cover_ref:
+                    break
+            if not has_cover_ref:
+                return False
+
+        return True
 
 
     def export_as_dict(self) -> dict[str,str | None]:
