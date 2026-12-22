@@ -156,29 +156,60 @@ class Book:
 
 
     def get_new_metadata_path(self) -> str:
-        """Uses calibredb show_metadata --as-opf to write fresh metadata.opf into metadata_temp without copying book files."""
+        """Uses calibredb export to write a full metadata.opf (including UUID and cover reference) into metadata_temp without copying book files."""
         # Add retry logic with exponential backoff to handle database locks
         max_retries = 3
+        os.makedirs(metadata_temp_dir, exist_ok=True)
         for attempt in range(max_retries):
             try:
                 # Add small delay before first attempt to allow other operations to complete
                 if attempt > 0:
                     delay = 2 ** attempt  # Exponential backoff: 2s, 4s
-                    print(f"[cover-metadata-enforcer] Retrying calibredb show_metadata (attempt {attempt + 1}/{max_retries}) after {delay}s delay...", flush=True)
+                    print(f"[cover-metadata-enforcer] Retrying calibredb export (attempt {attempt + 1}/{max_retries}) after {delay}s delay...", flush=True)
                     time.sleep(delay)
                 else:
                     # Small initial delay to ensure database writes are flushed
                     time.sleep(0.5)
 
-                result = subprocess.run(
-                    ["calibredb", "show_metadata", "--as-opf", "--with-library", self.calibre_library, str(self.book_id)],
-                    env=self.calibre_env, check=False, capture_output=True, text=True, encoding="utf-8", timeout=60
-                )
+                with tempfile.TemporaryDirectory(prefix=f"export-{self.book_id}-", dir=metadata_temp_dir) as export_dir:
+                    result = subprocess.run(
+                        [
+                            "calibredb",
+                            "export",
+                            "--single-dir",
+                            "--dont-save-extra-files",
+                            "--dont-update-metadata",
+                            "--formats",
+                            "__cwa_no_format__",
+                            "--template",
+                            "cover",
+                            "--to-dir",
+                            export_dir,
+                            "--with-library",
+                            self.calibre_library,
+                            str(self.book_id),
+                        ],
+                        env=self.calibre_env, check=False, capture_output=True, text=True, encoding="utf-8", timeout=60
+                    )
 
-                if result.returncode == 0:
-                    opf_content = (result.stdout or "").strip()
-                    if self._is_valid_opf_xml(opf_content):
-                        os.makedirs(metadata_temp_dir, exist_ok=True)
+                    if result.returncode == 0:
+                        candidate_opf = os.path.join(export_dir, "cover.opf")
+                        if not os.path.isfile(candidate_opf):
+                            opf_files = sorted(
+                                entry.path
+                                for entry in os.scandir(export_dir)
+                                if entry.is_file() and entry.name.lower().endswith(".opf")
+                            )
+                            candidate_opf = opf_files[0] if opf_files else None
+                        if not candidate_opf:
+                            raise FileNotFoundError(f"No OPF metadata file exported by calibredb export for book {self.book_id}")
+
+                        with open(candidate_opf, "r", encoding="utf-8") as f:
+                            opf_content = f.read().strip()
+
+                        if not self._is_valid_opf_xml(opf_content):
+                            raise FileNotFoundError("No valid OPF metadata with Calibre UUID returned by calibredb export")
+
                         opf_path = os.path.join(metadata_temp_dir, f"metadata-{self.book_id}.opf")
                         tmp_fd, tmp_path = tempfile.mkstemp(prefix=f"metadata-{self.book_id}-", suffix=".opf.tmp", dir=metadata_temp_dir)
                         try:
@@ -195,12 +226,14 @@ class Book:
                             raise
                         return opf_path
                     else:
-                        raise FileNotFoundError("No valid OPF metadata returned by calibredb show_metadata")
-                else:
-                    if attempt < max_retries - 1 and "database is locked" in (result.stderr or "").lower():
-                        continue  # Retry on database lock
-                    else:
-                        raise subprocess.CalledProcessError(result.returncode, result.args, result.stdout, result.stderr)
+                        stderr_lower = (result.stderr or "").lower()
+                        if attempt < max_retries - 1 and (
+                            "database is locked" in stderr_lower
+                            or "database table is locked" in stderr_lower
+                        ):
+                            continue  # Retry on database lock
+                        else:
+                            raise subprocess.CalledProcessError(result.returncode, result.args, result.stdout, result.stderr)
             except subprocess.TimeoutExpired:
                 if attempt < max_retries - 1:
                     continue
@@ -212,7 +245,7 @@ class Book:
 
     @staticmethod
     def _is_valid_opf_xml(content: str) -> bool:
-        """Return True only if content parses cleanly as a complete OPF <package> with <metadata>."""
+        """Return True only if content parses cleanly as an OPF <package> with <metadata> and a Calibre UUID."""
         if not content:
             return False
         import xml.etree.ElementTree as ET
@@ -223,7 +256,23 @@ class Book:
         root_local = root.tag.rsplit("}", 1)[-1].lower()
         if root_local != "package":
             return False
-        return any(child.tag.rsplit("}", 1)[-1].lower() == "metadata" for child in root)
+        metadata = next(
+            (child for child in root if child.tag.rsplit("}", 1)[-1].lower() == "metadata"),
+            None,
+        )
+        if metadata is None:
+            return False
+        for elem in metadata.iter():
+            if elem.tag.rsplit("}", 1)[-1].lower() != "identifier":
+                continue
+            has_uuid_scheme = any(
+                attr_name.rsplit("}", 1)[-1].lower() == "scheme"
+                and (attr_val or "").strip().lower() == "uuid"
+                for attr_name, attr_val in elem.attrib.items()
+            )
+            if has_uuid_scheme and (elem.text or "").strip():
+                return True
+        return False
 
 
     def export_as_dict(self) -> dict[str,str | None]:
