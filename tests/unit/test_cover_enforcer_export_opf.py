@@ -75,11 +75,13 @@ def _import_cover_enforcer():
     return mod
 
 
-def _make_book(ce, library="/calibre-books", book_id="42", extra_env=None):
+def _make_book(ce, library="/calibre-books", book_id="42", extra_env=None, cover_path=None):
     b = ce.Book.__new__(ce.Book)
     b.calibre_library = library
     b.book_id = book_id
     b.calibre_env = {"HOME": "/config", **(extra_env or {})}
+    if cover_path is not None:
+        b.cover_path = str(cover_path)
     return b
 
 
@@ -297,3 +299,116 @@ def test_export_opf_rejects_missing_malformed_or_uuidless_opf(tmp_path, monkeypa
     assert len(export_dirs) == 1
     assert not export_dirs[0].exists()
     assert list(temp_dir.iterdir()) == []
+
+
+SAMPLE_OPF3_URN_UUID = """<?xml version='1.0' encoding='utf-8'?>
+<package xmlns="http://www.idpf.org/2007/opf" unique-identifier="pub-id" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="pub-id">urn:uuid:12345678-1234-5678-1234-567812345678</dc:identifier>
+    <dc:title>OPF 3 Book</dc:title>
+  </metadata>
+  <guide>
+    <reference type="cover" title="Cover" href="cover.jpg"/>
+  </guide>
+</package>
+"""
+
+
+def test_export_opf_requires_cover_ref_when_library_cover_exists(tmp_path, monkeypatch):
+    ce = _import_cover_enforcer()
+    temp_dir = tmp_path / "metadata_temp"
+    book_dir = tmp_path / "book"
+    book_dir.mkdir()
+    cover_file = book_dir / "cover.jpg"
+    cover_file.write_bytes(b"\xff\xd8\xff\xe0cover")
+    monkeypatch.setattr(ce, "metadata_temp_dir", str(temp_dir))
+    monkeypatch.setattr(ce.time, "sleep", lambda _s: None)
+
+    monkeypatch.setattr(
+        ce.subprocess,
+        "run",
+        lambda cmd, **kwargs: (
+            (_extract_to_dir(cmd) / "cover.opf").write_text(SAMPLE_OPF_NO_COVER, encoding="utf-8"),
+            SimpleNamespace(returncode=0, stdout="", stderr="", args=cmd),
+        )[1],
+    )
+
+    book = _make_book(ce, cover_path=cover_file)
+    with pytest.raises(FileNotFoundError, match="cover.jpg"):
+        book.get_new_metadata_path()
+    assert list(temp_dir.iterdir()) == []
+
+
+def test_export_opf_accepts_cover_ref_when_library_cover_exists(tmp_path, monkeypatch):
+    ce = _import_cover_enforcer()
+    temp_dir = tmp_path / "metadata_temp"
+    book_dir = tmp_path / "book"
+    book_dir.mkdir()
+    cover_file = book_dir / "cover.jpg"
+    cover_file.write_bytes(b"\xff\xd8\xff\xe0cover")
+    monkeypatch.setattr(ce, "metadata_temp_dir", str(temp_dir))
+    monkeypatch.setattr(ce.time, "sleep", lambda _s: None)
+
+    monkeypatch.setattr(
+        ce.subprocess,
+        "run",
+        lambda cmd, **kwargs: (
+            (_extract_to_dir(cmd) / "cover.opf").write_text(SAMPLE_OPF_WITH_COVER, encoding="utf-8"),
+            SimpleNamespace(returncode=0, stdout="", stderr="", args=cmd),
+        )[1],
+    )
+
+    book = _make_book(ce, cover_path=cover_file)
+    opf_path = book.get_new_metadata_path()
+    assert Path(opf_path).is_file()
+    assert 'href="cover.jpg"' in Path(opf_path).read_text(encoding="utf-8")
+
+
+def test_export_opf_accepts_opf3_urn_uuid_and_rejects_bad_uuid_or_namespace(tmp_path, monkeypatch):
+    ce = _import_cover_enforcer()
+    assert ce.Book._is_valid_opf_xml(SAMPLE_OPF3_URN_UUID, require_cover=True)
+
+    bad_uuid_value = """<?xml version='1.0' encoding='utf-8'?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+    <dc:identifier opf:scheme="uuid">garbage</dc:identifier>
+  </metadata>
+</package>
+"""
+    wrong_namespace = """<?xml version='1.0' encoding='utf-8'?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+  <metadata xmlns:x="http://example.invalid/ns" xmlns:opf="http://www.idpf.org/2007/opf">
+    <x:identifier opf:scheme="uuid">12345678-1234-5678-1234-567812345678</x:identifier>
+  </metadata>
+</package>
+"""
+    assert not ce.Book._is_valid_opf_xml(bad_uuid_value)
+    assert not ce.Book._is_valid_opf_xml(wrong_namespace)
+
+
+def test_export_opf_fallback_skips_malformed_and_rejects_ambiguous(tmp_path, monkeypatch):
+    ce = _import_cover_enforcer()
+    temp_dir = tmp_path / "metadata_temp"
+    monkeypatch.setattr(ce, "metadata_temp_dir", str(temp_dir))
+    monkeypatch.setattr(ce.time, "sleep", lambda _s: None)
+
+    def run_mixed(cmd, **kwargs):
+        export_dir = _extract_to_dir(cmd)
+        (export_dir / "a.opf").write_text("<broken", encoding="utf-8")
+        (export_dir / "b.OPF").write_text(SAMPLE_OPF_NO_COVER, encoding="utf-8")
+        return SimpleNamespace(returncode=0, stdout="", stderr="", args=cmd)
+
+    monkeypatch.setattr(ce.subprocess, "run", run_mixed)
+    book = _make_book(ce)
+    opf_path = book.get_new_metadata_path()
+    assert "87654321-4321-8765-4321-876543218765" in Path(opf_path).read_text(encoding="utf-8")
+
+    def run_ambiguous(cmd, **kwargs):
+        export_dir = _extract_to_dir(cmd)
+        (export_dir / "a.opf").write_text(SAMPLE_OPF_NO_COVER, encoding="utf-8")
+        (export_dir / "b.opf").write_text(SAMPLE_OPF_WITH_COVER, encoding="utf-8")
+        return SimpleNamespace(returncode=0, stdout="", stderr="", args=cmd)
+
+    monkeypatch.setattr(ce.subprocess, "run", run_ambiguous)
+    with pytest.raises(FileNotFoundError, match="Ambiguous"):
+        book.get_new_metadata_path()

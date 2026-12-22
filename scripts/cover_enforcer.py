@@ -193,22 +193,8 @@ class Book:
                     )
 
                     if result.returncode == 0:
-                        candidate_opf = os.path.join(export_dir, "cover.opf")
-                        if not os.path.isfile(candidate_opf):
-                            opf_files = sorted(
-                                entry.path
-                                for entry in os.scandir(export_dir)
-                                if entry.is_file() and entry.name.lower().endswith(".opf")
-                            )
-                            candidate_opf = opf_files[0] if opf_files else None
-                        if not candidate_opf:
-                            raise FileNotFoundError(f"No OPF metadata file exported by calibredb export for book {self.book_id}")
-
-                        with open(candidate_opf, "r", encoding="utf-8") as f:
-                            opf_content = f.read().strip()
-
-                        if not self._is_valid_opf_xml(opf_content):
-                            raise FileNotFoundError("No valid OPF metadata with Calibre UUID returned by calibredb export")
+                        require_cover = bool(getattr(self, "cover_path", None)) and os.path.isfile(self.cover_path)
+                        opf_content = self._select_exported_opf(export_dir, require_cover=require_cover)
 
                         opf_path = os.path.join(metadata_temp_dir, f"metadata-{self.book_id}.opf")
                         tmp_fd, tmp_path = tempfile.mkstemp(prefix=f"metadata-{self.book_id}-", suffix=".opf.tmp", dir=metadata_temp_dir)
@@ -243,36 +229,153 @@ class Book:
         # If all retries failed
         raise RuntimeError(f"Failed to export metadata for book {self.book_id} after {max_retries} attempts")
 
+    def _select_exported_opf(self, export_dir: str, *, require_cover: bool = False) -> str:
+        """Select and validate the single exported OPF file from export_dir."""
+        preferred = os.path.join(export_dir, "cover.opf")
+        if os.path.isfile(preferred):
+            try:
+                with open(preferred, "r", encoding="utf-8") as f:
+                    content = f.read().strip()
+            except (OSError, UnicodeDecodeError):
+                content = ""
+            if self._is_valid_opf_xml(content, require_cover=require_cover):
+                return content
+
+        opf_files = sorted(
+            entry.path
+            for entry in os.scandir(export_dir)
+            if entry.is_file()
+            and entry.name.lower().endswith(".opf")
+            and os.path.abspath(entry.path) != os.path.abspath(preferred)
+        )
+        valid_contents: list[str] = []
+        for path in opf_files:
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    content = f.read().strip()
+            except (OSError, UnicodeDecodeError):
+                continue
+            if self._is_valid_opf_xml(content, require_cover=require_cover):
+                valid_contents.append(content)
+
+        if len(valid_contents) == 1:
+            return valid_contents[0]
+        if len(valid_contents) > 1:
+            raise FileNotFoundError(
+                f"Ambiguous OPF export for book {self.book_id}: {len(valid_contents)} valid OPF files found"
+            )
+        if require_cover:
+            raise FileNotFoundError(
+                f"No valid OPF metadata with Calibre UUID and cover.jpg reference returned by calibredb export for book {self.book_id}"
+            )
+        raise FileNotFoundError(
+            f"No valid OPF metadata with Calibre UUID returned by calibredb export for book {self.book_id}"
+        )
+
     @staticmethod
-    def _is_valid_opf_xml(content: str) -> bool:
-        """Return True only if content parses cleanly as an OPF <package> with <metadata> and a Calibre UUID."""
+    def _is_valid_opf_xml(content: str, *, require_cover: bool = False) -> bool:
+        """Return True only if content is a valid OPF <package> with <metadata>, a valid UUID, and (when required) a cover.jpg guide reference."""
         if not content:
             return False
+        import uuid as _uuid
         import xml.etree.ElementTree as ET
+
+        OPF_NS = "http://www.idpf.org/2007/opf"
+        DC_NS = "http://purl.org/dc/elements/1.1/"
+
+        def _split_tag(tag: str) -> tuple[str, str]:
+            if tag.startswith("{") and "}" in tag:
+                ns, local = tag[1:].split("}", 1)
+                return ns, local
+            return "", tag
+
+        def _is_valid_uuid(raw: str) -> bool:
+            try:
+                _uuid.UUID(raw)
+                return True
+            except (ValueError, AttributeError, TypeError):
+                return False
+
         try:
             root = ET.fromstring(content)
         except ET.ParseError:
             return False
-        root_local = root.tag.rsplit("}", 1)[-1].lower()
-        if root_local != "package":
+
+        root_ns, root_local = _split_tag(root.tag)
+        if root_local.lower() != "package" or root_ns not in ("", OPF_NS):
             return False
+
         metadata = next(
-            (child for child in root if child.tag.rsplit("}", 1)[-1].lower() == "metadata"),
+            (
+                child
+                for child in root
+                if _split_tag(child.tag)[1].lower() == "metadata"
+                and _split_tag(child.tag)[0] in ("", OPF_NS)
+            ),
             None,
         )
         if metadata is None:
             return False
+
+        unique_id_ref = (root.attrib.get("unique-identifier") or "").strip()
+        has_valid_uuid = False
         for elem in metadata.iter():
-            if elem.tag.rsplit("}", 1)[-1].lower() != "identifier":
+            ns, local = _split_tag(elem.tag)
+            if local.lower() != "identifier" or ns != DC_NS:
                 continue
-            has_uuid_scheme = any(
-                attr_name.rsplit("}", 1)[-1].lower() == "scheme"
-                and (attr_val or "").strip().lower() == "uuid"
-                for attr_name, attr_val in elem.attrib.items()
-            )
-            if has_uuid_scheme and (elem.text or "").strip():
-                return True
-        return False
+            raw_text = (elem.text or "").strip()
+            if not raw_text:
+                continue
+
+            # OPF 2.0 Calibre form: <dc:identifier opf:scheme="uuid">...</dc:identifier>
+            has_uuid_scheme = False
+            for attr_name, attr_val in elem.attrib.items():
+                attr_ns, attr_local = _split_tag(attr_name)
+                if (
+                    attr_local.lower() == "scheme"
+                    and attr_ns in ("", OPF_NS)
+                    and (attr_val or "").strip().lower() == "uuid"
+                ):
+                    has_uuid_scheme = True
+                    break
+
+            if has_uuid_scheme:
+                candidate = raw_text[9:] if raw_text.lower().startswith("urn:uuid:") else raw_text
+                if _is_valid_uuid(candidate):
+                    has_valid_uuid = True
+                    break
+
+            # OPF 3.0 unique-identifier form: <dc:identifier id="uid">urn:uuid:...</dc:identifier>
+            elem_id = (elem.attrib.get("id") or "").strip()
+            if unique_id_ref and elem_id == unique_id_ref and raw_text.lower().startswith("urn:uuid:"):
+                if _is_valid_uuid(raw_text[9:]):
+                    has_valid_uuid = True
+                    break
+
+        if not has_valid_uuid:
+            return False
+
+        if require_cover:
+            has_cover_ref = False
+            for child in root:
+                c_ns, c_local = _split_tag(child.tag)
+                if c_local.lower() != "guide" or c_ns not in ("", OPF_NS):
+                    continue
+                for ref in child:
+                    r_ns, r_local = _split_tag(ref.tag)
+                    if r_local.lower() != "reference" or r_ns not in ("", OPF_NS):
+                        continue
+                    ref_type = (ref.attrib.get("type") or "").strip().lower()
+                    ref_href = (ref.attrib.get("href") or "").strip()
+                    if ref_type == "cover" and ref_href == "cover.jpg":
+                        has_cover_ref = True
+                        break
+                if has_cover_ref:
+                    break
+            if not has_cover_ref:
+                return False
+
+        return True
 
 
     def export_as_dict(self) -> dict[str,str | None]:
